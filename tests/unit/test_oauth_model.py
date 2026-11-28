@@ -199,7 +199,56 @@ async def test_get_pending_by_state(
     assert mock_db.fetch_one.await_args is not None
     query, args = mock_db.fetch_one.await_args[0]
     assert "access_token LIKE %s" in query
-    assert args == ("pending:secret_state_123:%",)
+    assert args == ("pending:secret\\_state\\_123:%",)
+
+
+@pytest.mark.asyncio
+async def test_get_pending_by_state_escapes_like_wildcards(
+    mock_db: MockDatabaseManager,
+    token_model: IFLiveTokensModel,
+) -> None:
+    """Verify get_pending_by_state escapes SQL LIKE metacharacters (%, _, \\)."""
+    state_with_wildcards = "abc%def_ghi\\jkl"
+    mock_db.fetch_one.return_value = {
+        "pilot_id": 1,
+        "access_token": f"pending:{state_with_wildcards}:verifier_789",
+        "refresh_token": "",
+        "expires_at": datetime(2026, 11, 8, 19, 0, 0, tzinfo=UTC),
+        "scope": "",
+        "if_user_id": None,
+        "created_at": None,
+        "updated_at": None,
+    }
+
+    result = await token_model.get_pending_by_state(state_with_wildcards)
+
+    assert result is not None
+    assert mock_db.fetch_one.await_args is not None
+    query, args = mock_db.fetch_one.await_args[0]
+    assert "ESCAPE '\\\\'" in query
+    assert args == ("pending:abc\\%def\\_ghi\\\\jkl:%",)
+
+
+@pytest.mark.asyncio
+async def test_get_pending_by_state_rejects_mismatched_state(
+    mock_db: MockDatabaseManager,
+    token_model: IFLiveTokensModel,
+) -> None:
+    """Verify get_pending_by_state returns None if stored state does not match literally."""
+    mock_db.fetch_one.return_value = {
+        "pilot_id": 1,
+        "access_token": "pending:other_state_999:code_verifier_456",
+        "refresh_token": "",
+        "expires_at": datetime(2026, 11, 8, 19, 0, 0, tzinfo=UTC),
+        "scope": "",
+        "if_user_id": None,
+        "created_at": None,
+        "updated_at": None,
+    }
+
+    result = await token_model.get_pending_by_state("secret_%")
+
+    assert result is None
 
 
 # =========================================================================

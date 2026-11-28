@@ -1,6 +1,7 @@
 """OAuth Token Model and Domain Schemas for Infinite Flight v3 (TASK-2.2)."""
 
 import contextlib
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 
@@ -130,13 +131,27 @@ class IFLiveTokensModel:
         row = await self.db.fetch_one(query, args)
         return self._normalize_row(row)
 
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Escape SQL LIKE metacharacters (\\, %, _) for literal matching."""
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     async def get_pending_by_state(self, state: str) -> dict[str, Any] | None:
-        """Fetch pending authorization token row matching pending:<state>:%."""
+        """Fetch pending authorization token row matching pending:<state>:% literally."""
+        escaped_state = self._escape_like(state)
         query = """
-            SELECT * FROM live_if_oauth_tokens WHERE access_token LIKE %s
+            SELECT * FROM live_if_oauth_tokens WHERE access_token LIKE %s ESCAPE '\\\\'
         """
-        args = (f"pending:{state}:%",)
+        args = (f"pending:{escaped_state}:%",)
         row = await self.db.fetch_one(query, args)
+        if not row:
+            return None
+        access_token = row.get("access_token")
+        if not isinstance(access_token, str):
+            return None
+        parts = access_token.split(":", 2)
+        if len(parts) != 3 or parts[0] != "pending" or not secrets.compare_digest(parts[1], state):
+            return None
         return self._normalize_row(row)
 
     async def save_token(

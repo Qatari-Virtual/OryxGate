@@ -46,7 +46,7 @@ Provides persistence and retrieval operations on the `live_if_oauth_tokens` MySQ
 - **Methods:**
   - `get_by_pilot_id(pilot_id: int) -> dict[str, Any] | None`: Retrieves token row by pilot ID. Returned dictionary timestamps (`expires_at`, `created_at`, `updated_at`) are guaranteed to be timezone-aware UTC `datetime` objects.
   - `get_by_if_user_id(if_user_id: str) -> dict[str, Any] | None`: Retrieves token row by Infinite Flight user UUID.
-  - `get_pending_by_state(state: str) -> dict[str, Any] | None`: Retrieves pending PKCE authorization row matching `pending:<state>:%`.
+  - `get_pending_by_state(state: str) -> dict[str, Any] | None`: Retrieves pending PKCE authorization row matching `pending:<state>:%` literally (escaping SQL `LIKE` metacharacters and verifying the stored state matches `state` exactly).
   - `save_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str, if_user_id: str | None = None) -> int`: Upserts token record using `INSERT ... ON DUPLICATE KEY UPDATE`. Accepts timezone-aware `datetime`, naive `datetime` (assumed UTC), ISO 8601 string, or unix timestamp, normalizing and persisting in UTC.
   - `update_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str) -> int`: Updates access token, refresh token, UTC expiration date, and scope for a given `pilot_id`.
   - `update_if_user_id(pilot_id: int, if_user_id: str) -> int`: Updates the Infinite Flight user UUID for a given `pilot_id`.
