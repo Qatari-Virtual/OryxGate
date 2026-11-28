@@ -102,10 +102,10 @@ Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance
 
 ### D. Upstream Client Abstractions & Centralized OAuth Management
 - **`IFLiveClient` (v3):** High-level client handling Bearer auth, automatic 429 rate limit backoff (reading `retry-after` / regex seconds), pagination, and domain dataclasses.
-- **Centralized Master OAuth Token (`live_if_oauth_tokens`):**
-  Infinite Flight v3 operations do not require multi-tenant pilot token delegation. Instead, the organization owner account (`pilot_id = 1` in `live_if_oauth_tokens`) possesses full administrative permissions (Organization Owner/Admin role) across the entire fleet.
-  - This single master token has maximum scopes (`openid profile offline_access live:organizations.read live:aircraft.read live:schedules.read live:schedules.write`), granting full authority to read fleet telemetry, create/reorder/delete schedules, assign/remove crew, and file flight plans.
-  - OryxGate's `TokenManager` monitors this master token in `live_if_oauth_tokens`. Whenever `expires_at < utcnow() + 60s`, it automatically invokes the OAuth2 `refresh_token` flow against Infinite Flight Auth v2, updates MySQL, and ensures 24/7 uninterrupted gateway operations without manual re-authorization.
+- **Multi-Admin OAuth Token Pool & Key Rotation (`live_if_oauth_tokens`):**
+  Infinite Flight v3 enforces per-user rate limits (5 req/min standard, **20 req/min per Pro user**). Rather than relying on a single hardcoded `pilot_id = 1` account, OryxGate allows multiple Organization Admins (all Pro users) to sign in and rotates requests across their valid tokens, scaling effective throughput to `signed_in_valid_admins × 20 req/min`.
+  - Each signed-in admin token carries organization scopes (`openid profile offline_access live:organizations.read live:aircraft.read live:schedules.read live:schedules.write`).
+  - OryxGate's `TokenManager` monitors all valid tokens in `live_if_oauth_tokens` (`is_valid = 1`). Whenever a selected token has `expires_at < utcnow() + 60s`, it automatically invokes the OAuth2 `refresh_token` flow against Infinite Flight Auth v2 and updates MySQL. If an admin's refresh token is revoked or invalid (`invalid_grant`), that admin is marked `is_valid = 0` with `invalid_reason` and `TokenManager` automatically fails over to the next valid admin in the pool.
   - Downstream consumers (Discord bot, WebApp) never deal with IF OAuth tokens—they simply call OryxGate using their standard Gateway Bearer token.
 - **`InfiniteFlightAPIManager` (v2):** Async wrapper for public v2 endpoints with auto-reconnecting HTTP sessions and fast `orjson` deserialization.
 - **`CrewCenterAPIManager`:** Submits PIREPs and resolves aircraft models to database IDs.

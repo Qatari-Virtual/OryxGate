@@ -43,12 +43,18 @@ def normalize_utc_datetime(value: Any) -> datetime:
 class OAuthTokenRecord(BaseModel):
     """Domain model representing an Infinite Flight OAuth token record."""
 
-    pilot_id: int = Field(..., description="Pilot ID (pilot_id = 1 is the Master/Admin token)")
+    pilot_id: int = Field(..., description="Pilot ID of the signed-in organization admin")
     access_token: str = Field(..., description="OAuth access token or pending flow state")
     refresh_token: str = Field(default="", description="OAuth refresh token")
     expires_at: datetime = Field(..., description="Access token expiration UTC timestamp")
     scope: str = Field(default="", description="OAuth authorized scopes")
     if_user_id: str | None = Field(default=None, description="Infinite Flight user UUID")
+    is_valid: bool = Field(
+        default=True, description="Whether the signed-in admin session is valid for rotation"
+    )
+    invalid_reason: str | None = Field(
+        default=None, description="Failure reason if the session was marked invalid"
+    )
     created_at: datetime | None = Field(default=None, description="Record creation UTC timestamp")
     updated_at: datetime | None = Field(
         default=None, description="Record last update UTC timestamp"
@@ -96,7 +102,7 @@ class IFLiveTokensModel:
 
     @staticmethod
     def _normalize_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
-        """Ensure all datetime columns in the retrieved row are timezone-aware UTC."""
+        """Ensure all datetime and boolean columns in the retrieved row are normalized."""
         if not row:
             return None
         normalized = dict(row)
@@ -105,6 +111,8 @@ class IFLiveTokensModel:
             if val is not None:
                 with contextlib.suppress(ValueError, TypeError):
                     normalized[col] = normalize_utc_datetime(val)
+        if "is_valid" in normalized and normalized["is_valid"] is not None:
+            normalized["is_valid"] = bool(normalized["is_valid"])
         return normalized
 
     async def _write(self, query: str, args: tuple[Any, ...]) -> int:
@@ -121,6 +129,24 @@ class IFLiveTokensModel:
         args = (pilot_id,)
         row = await self.db.fetch_one(query, args)
         return self._normalize_row(row)
+
+    async def get_valid_tokens(self) -> list[dict[str, Any]]:
+        """Fetch all valid, non-pending admin token records ordered by pilot_id."""
+        query = """
+            SELECT * FROM live_if_oauth_tokens
+            WHERE is_valid = 1 AND access_token NOT LIKE 'pending:%'
+            ORDER BY pilot_id ASC
+        """
+        rows = await self.db.fetch_all(query)
+        return [norm for row in rows if (norm := self._normalize_row(row)) is not None]
+
+    async def list_all_tokens(self) -> list[dict[str, Any]]:
+        """Fetch all token records ordered by pilot_id for pool status inspection."""
+        query = """
+            SELECT * FROM live_if_oauth_tokens ORDER BY pilot_id ASC
+        """
+        rows = await self.db.fetch_all(query)
+        return [norm for row in rows if (norm := self._normalize_row(row)) is not None]
 
     async def get_by_if_user_id(self, if_user_id: str) -> dict[str, Any] | None:
         """Fetch token record by Infinite Flight user UUID with timezone-aware UTC timestamps."""
@@ -166,14 +192,16 @@ class IFLiveTokensModel:
         """Insert or update token row, guaranteeing expires_at is stored in UTC."""
         normalized_expires = normalize_utc_datetime(expires_at)
         query = """
-            INSERT INTO live_if_oauth_tokens (pilot_id, access_token, refresh_token, expires_at, scope, if_user_id, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
+            INSERT INTO live_if_oauth_tokens (pilot_id, access_token, refresh_token, expires_at, scope, if_user_id, is_valid, invalid_reason, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, 1, NULL, NOW(), NOW())
             ON DUPLICATE KEY UPDATE
                 access_token = VALUES(access_token),
                 refresh_token = VALUES(refresh_token),
                 expires_at = VALUES(expires_at),
                 scope = VALUES(scope),
                 if_user_id = VALUES(if_user_id),
+                is_valid = 1,
+                invalid_reason = NULL,
                 updated_at = NOW()
         """
         args = (pilot_id, access_token, refresh_token, normalized_expires, scope, if_user_id)
@@ -191,11 +219,31 @@ class IFLiveTokensModel:
         normalized_expires = normalize_utc_datetime(expires_at)
         query = """
             UPDATE live_if_oauth_tokens
-            SET access_token = %s, refresh_token = %s, expires_at = %s, scope = %s, updated_at = NOW()
+            SET access_token = %s, refresh_token = %s, expires_at = %s, scope = %s,
+                is_valid = 1, invalid_reason = NULL, updated_at = NOW()
             WHERE pilot_id = %s
         """
         args = (access_token, refresh_token, normalized_expires, scope, pilot_id)
         return await self.db.execute(query, args)
+
+    async def mark_invalid(self, pilot_id: int, reason: str) -> int:
+        """Mark an admin token as invalid with a reason so rotation skips it."""
+        truncated_reason = reason[:255]
+        query = """
+            UPDATE live_if_oauth_tokens
+            SET is_valid = 0, invalid_reason = %s, updated_at = NOW()
+            WHERE pilot_id = %s
+        """
+        return await self.db.execute(query, (truncated_reason, pilot_id))
+
+    async def mark_valid(self, pilot_id: int) -> int:
+        """Mark an admin token as valid and clear any previous invalid_reason."""
+        query = """
+            UPDATE live_if_oauth_tokens
+            SET is_valid = 1, invalid_reason = NULL, updated_at = NOW()
+            WHERE pilot_id = %s
+        """
+        return await self.db.execute(query, (pilot_id,))
 
     async def update_if_user_id(self, pilot_id: int, if_user_id: str) -> int:
         """Update if_user_id for a given pilot_id."""

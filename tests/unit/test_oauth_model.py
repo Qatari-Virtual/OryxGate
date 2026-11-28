@@ -461,3 +461,112 @@ def test_oauth_token_record_pending() -> None:
     assert record.is_pending is True
     assert record.pending_state == "state123"
     assert record.pending_verifier == "verifier456"
+
+
+# =========================================================================
+# Multi-Admin Pool & Validity Tracking Tests
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_get_valid_tokens_filters_valid_and_normalizes_timestamps(
+    mock_db: MockDatabaseManager,
+    token_model: IFLiveTokensModel,
+) -> None:
+    """get_valid_tokens queries active non-pending tokens and normalizes UTC timestamps."""
+    mock_db.fetch_all.return_value = [
+        {
+            "pilot_id": 10,
+            "access_token": "tok_admin_10",
+            "refresh_token": "ref_admin_10",
+            "expires_at": datetime(2026, 11, 28, 18, 0, 0),
+            "scope": "openid offline_access",
+            "if_user_id": "uuid-10",
+            "is_valid": 1,
+            "invalid_reason": None,
+            "created_at": datetime(2026, 11, 28, 17, 0, 0),
+            "updated_at": datetime(2026, 11, 28, 17, 0, 0),
+        },
+        {
+            "pilot_id": 25,
+            "access_token": "tok_admin_25",
+            "refresh_token": "ref_admin_25",
+            "expires_at": datetime(2026, 11, 28, 19, 0, 0),
+            "scope": "openid offline_access",
+            "if_user_id": "uuid-25",
+            "is_valid": 1,
+            "invalid_reason": None,
+            "created_at": datetime(2026, 11, 28, 17, 0, 0),
+            "updated_at": datetime(2026, 11, 28, 17, 0, 0),
+        },
+    ]
+
+    rows = await token_model.get_valid_tokens()
+
+    assert len(rows) == 2
+    assert rows[0]["pilot_id"] == 10
+    assert rows[1]["pilot_id"] == 25
+    assert rows[0]["expires_at"].tzinfo == UTC
+    assert rows[0]["is_valid"] is True
+
+    query = mock_db.fetch_all.call_args[0][0]
+    assert "is_valid = 1" in query
+    assert "NOT LIKE 'pending:%'" in query
+
+
+@pytest.mark.asyncio
+async def test_list_all_tokens_returns_normalized_rows(
+    mock_db: MockDatabaseManager,
+    token_model: IFLiveTokensModel,
+) -> None:
+    """list_all_tokens returns all token rows with normalized timestamps and booleans."""
+    mock_db.fetch_all.return_value = [
+        {
+            "pilot_id": 10,
+            "access_token": "tok_10",
+            "refresh_token": "ref_10",
+            "expires_at": datetime(2026, 11, 28, 18, 0, 0),
+            "scope": "openid",
+            "is_valid": 0,
+            "invalid_reason": "invalid_grant",
+        }
+    ]
+
+    rows = await token_model.list_all_tokens()
+
+    assert len(rows) == 1
+    assert rows[0]["is_valid"] is False
+    assert rows[0]["invalid_reason"] == "invalid_grant"
+    assert rows[0]["expires_at"].tzinfo == UTC
+
+
+@pytest.mark.asyncio
+async def test_mark_invalid_and_mark_valid(
+    mock_db: MockDatabaseManager,
+    token_model: IFLiveTokensModel,
+) -> None:
+    """mark_invalid and mark_valid update validity state in live_if_oauth_tokens."""
+    await token_model.mark_invalid(42, "invalid_grant: token revoked")
+    query_inv, args_inv = mock_db.execute.call_args[0]
+    assert "is_valid = 0" in query_inv
+    assert "invalid_reason = %s" in query_inv
+    assert args_inv == ("invalid_grant: token revoked", 42)
+
+    await token_model.mark_valid(42)
+    query_val, args_val = mock_db.execute.call_args[0]
+    assert "is_valid = 1" in query_val
+    assert "invalid_reason = NULL" in query_val
+    assert args_val == (42,)
+
+
+def test_oauth_token_record_validity_defaults() -> None:
+    """OAuthTokenRecord defaults to is_valid=True and invalid_reason=None."""
+    record = OAuthTokenRecord(
+        pilot_id=7,
+        access_token="tok_7",
+        refresh_token="ref_7",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        scope="openid",
+    )
+    assert record.is_valid is True
+    assert record.invalid_reason is None

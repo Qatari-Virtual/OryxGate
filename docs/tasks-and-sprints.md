@@ -20,10 +20,10 @@ flowchart TD
         T1_4 --> T1_5["1.5 Auth & Health E2E Tests"]
     end
 
-    subgraph Sprint2 ["Sprint 2: Database & Master OAuth"]
+    subgraph Sprint2 ["Sprint 2: Database & Multi-Admin OAuth Pool"]
         T1_5 --> T2_1["2.1 aiomysql Database Pool"]
-        T2_1 --> T2_2["2.2 live_if_oauth_tokens Model"]
-        T2_2 --> T2_3["2.3 TokenManager & Auto-Refresh"]
+        T2_1 --> T2_2["2.2 live_if_oauth_tokens Model & Validity"]
+        T2_2 --> T2_3["2.3 TokenManager Pool & Rotation"]
         T2_3 --> T2_4["2.4 Token Manager Integration Tests"]
     end
 
@@ -114,8 +114,8 @@ flowchart TD
 
 ---
 
-### 🏃 Sprint 2: Database Layer & Master OAuth Management
-**Goal:** Connect to the shared MySQL database and implement self-healing master OAuth token management for Infinite Flight v3.
+### 🏃 Sprint 2: Database Layer & Multi-Admin OAuth Pool
+**Goal:** Connect to the shared MySQL database and implement self-healing multi-admin OAuth token management, validity tracking, and key rotation for Infinite Flight v3 (scaling throughput as `valid_admins * 20 req/min` for Pro users).
 
 #### `TASK-2.1`: Asynchronous MySQL Connection Pool (`app/upstream/database.py`)
 - **Description:** Implement `DatabaseManager` using `aiomysql.create_pool` with `DictCursor`. Include automatic pool reconnection on `OperationalError`.
@@ -124,25 +124,33 @@ flowchart TD
   - Acquires connections from pool, executes parameterized queries, and releases safely.
   - Stale or severed connections reconnect transparently on retry.
 
-#### `TASK-2.2`: OAuth Token Model (`app/models/oauth.py`)
-- **Description:** Implement `IFLiveTokensModel` with methods `get_by_pilot_id`, `save_token`, `update_token`, `delete_token` matching the `live_if_oauth_tokens` schema.
+#### `TASK-2.2`: OAuth Token Model & Validity Tracking (`app/models/oauth.py`)
+- **Description:** Implement `IFLiveTokensModel` matching the `live_if_oauth_tokens` schema without hardcoding `pilot_id = 1`. Support multiple signed-in org admins with validity tracking (`is_valid`, `invalid_reason`). Add `get_valid_tokens`, `list_all_tokens`, `mark_invalid`, and `mark_valid` alongside `get_by_pilot_id`, `save_token`, `update_token`, `delete_token`.
 - **Dependencies:** `TASK-2.1`.
 - **Acceptance Criteria (AC):**
-  - Reads and writes `pilot_id = 1` master token with timezone-aware UTC timestamps.
+  - Reads and writes multiple admin tokens with timezone-aware UTC timestamps.
+  - Tracks whether each admin's sign-in is valid (`is_valid`) or invalidated (`invalid_reason`).
 
-#### `TASK-2.3`: Master OAuth Token Manager & Auto-Refresh (`app/services/token_manager.py`)
-- **Description:** Build `TokenManager` to manage the master token (`pilot_id = 1`). Check `expires_at < utcnow() + 60s`, execute `grant_type=refresh_token` against IF Auth v2, and persist refreshed tokens.
+#### `TASK-2.3`: Multi-Admin OAuth Token Manager, Rotation & Auto-Refresh (`app/services/token_manager.py`)
+- **Description:** Build `TokenManager` to manage the pool of signed-in org admin tokens (removing `pilot_id = 1` hardcoding). Rotate across valid tokens (round-robin), check `expires_at < utcnow() + 60s` per token, execute `grant_type=refresh_token` against IF Auth v2 (using `IF_CLIENT_ID`), persist refreshed tokens atomically, and mark revoked/invalid tokens (`invalid_grant`) as `is_valid=False` while failing over to the next valid admin.
 - **Dependencies:** `TASK-2.2`.
 - **Acceptance Criteria (AC):**
-  - Unexpired token returns stored `access_token` immediately.
+  - Unexpired token in the pool returns stored `access_token` immediately and rotates across valid admins.
   - Expiring token triggers refresh call and updates MySQL atomically.
-  - Invalid refresh token raises descriptive `IFLiveAuthError`.
+  - Invalid refresh token for one admin marks that admin `is_valid=False` with reason and fails over to another valid admin; raises descriptive `IFLiveAuthError` only when no valid tokens remain.
 
 #### `TASK-2.4`: Database & Token Manager Integration Tests (`tests/integration/test_token_manager.py`)
-- **Description:** Mock IF Auth v2 `/connect/token` responses with `respx` and test auto-refresh, expiration calculation, and database synchronization.
+- **Description:** Mock IF Auth v2 `/connect/token` responses with `respx` and test multi-admin rotation, auto-refresh, expiration calculation, invalidation/failover, and database synchronization.
 - **Dependencies:** `TASK-2.3`.
 - **Acceptance Criteria (AC):**
-  - Automated tests verify token lifecycle transitions (valid $\rightarrow$ near-expiry $\rightarrow$ refreshed).
+  - Automated tests verify token lifecycle transitions (valid $\rightarrow$ near-expiry $\rightarrow$ refreshed, and revoked $\rightarrow$ marked invalid $\rightarrow$ failover to next admin).
+
+#### `TASK-2.5` (Follow-Up MR): Admin PKCE Sign-In & Pool Status Endpoints (`app/api/v1/auth.py`)
+- **Description:** Expose admin OAuth connect/callback endpoints (`GET /api/v1/auth/if/login`, `GET /api/v1/auth/if/callback`) for org admins to sign in with Infinite Flight Connect, plus `GET /api/v1/auth/if/status` to inspect which admin sessions are valid/invalid and current effective rate limit (`valid_admins * 20/min`).
+- **Dependencies:** `TASK-2.3`, `TASK-1.3`.
+- **Acceptance Criteria (AC):**
+  - Org admins can complete PKCE OAuth flow and be added to the active rotation pool (`is_valid=True`).
+  - Status endpoint reports per-admin validity without exposing raw tokens.
 
 ---
 

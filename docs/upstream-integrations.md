@@ -30,14 +30,15 @@ sequenceDiagram
     Gateway->>DB: Save encrypted token row
 ```
 
-### Master OAuth Token Management (`live_if_oauth_tokens`)
-Infinite Flight v3 access is anchored to the organization owner/executive account (stored under `pilot_id = 1` in `live_if_oauth_tokens`), which holds maximum permissions across the organization (read roster, view positions, manage schedules, update flight plans).
+### Multi-Admin OAuth Token Pool & Rotation (`live_if_oauth_tokens`)
+Infinite Flight v3 enforces per-user rate limits (5 req/min standard, **20 req/min per Pro user**). Rather than relying on a single hardcoded `pilot_id = 1` account, OryxGate maintains a pool of signed-in **Organization Admin** accounts (all Pro users) in `live_if_oauth_tokens`, scaling effective v3 capacity to `signed_in_valid_admins × 20 req/min`.
 
-- **Token Loading:** OryxGate loads the master token on startup or request via `IFLiveTokensModel.get_by_pilot_id(1)`.
-- **Auto-Refresh Protocol:** Before issuing any request using `IFLiveClient`, OryxGate checks the token expiration:
-  - If `expires_at < utcnow() + 60s`, OryxGate automatically calls `/connect/token` with `grant_type=refresh_token`.
-  - It saves the updated access token, refresh token, and new expiration date back into `live_if_oauth_tokens`.
-  - If the refresh token is revoked or invalid (`invalid_grant`), OryxGate logs an alert that re-authorization is required.
+- **Pool Loading & Rotation:** OryxGate loads all active, valid admin tokens via `IFLiveTokensModel.get_valid_tokens()` and rotates across them (round-robin) on each `IFLiveClient` request, without hardcoding `pilot_id = 1`.
+- **Validity Tracking (`is_valid` / `invalid_reason`):** Each row tracks whether the admin's sign-in session is currently valid (`is_valid = True`) or has been invalidated (`is_valid = False` with `invalid_reason`, e.g. `invalid_grant`).
+- **Auto-Refresh & Failover Protocol:** Before issuing a request, `TokenManager` selects the next valid admin in rotation and checks expiration:
+  - If `expires_at < utcnow() + 60s`, `TokenManager` automatically calls `/connect/token` with `grant_type=refresh_token` (and configured `IF_CLIENT_ID`).
+  - On success, it saves the updated access token, refresh token, and new expiration date back into `live_if_oauth_tokens`.
+  - If the refresh token is revoked or invalid (`invalid_grant` / 401), `TokenManager` marks that admin's row `is_valid = False` with the failure reason, logs an alert that re-authorization is needed for that admin, and **automatically fails over to the next valid admin** in the pool. Only if **zero** valid tokens remain does it raise `IFLiveAuthError`.
 - **Decoupled Downstream:** Downstream consumers (Discord bot, WebApp) never touch IF OAuth tokens or need individual pilot OAuth sessions; they interact exclusively through OryxGate's API.
 
 #### `IFLiveTokensModel` Specification (`app/models/oauth.py`)
@@ -45,15 +46,31 @@ Provides persistence and retrieval operations on the `live_if_oauth_tokens` MySQ
 
 - **Methods:**
   - `get_by_pilot_id(pilot_id: int) -> dict[str, Any] | None`: Retrieves token row by pilot ID. Returned dictionary timestamps (`expires_at`, `created_at`, `updated_at`) are guaranteed to be timezone-aware UTC `datetime` objects.
+  - `get_valid_tokens() -> list[dict[str, Any]]`: Retrieves all non-pending token rows where `is_valid = 1`, ordered deterministically (e.g., `pilot_id ASC`) for round-robin rotation.
+  - `list_all_tokens() -> list[dict[str, Any]]`: Retrieves all token rows (for admin pool status inspection).
   - `get_by_if_user_id(if_user_id: str) -> dict[str, Any] | None`: Retrieves token row by Infinite Flight user UUID.
   - `get_pending_by_state(state: str) -> dict[str, Any] | None`: Retrieves pending PKCE authorization row matching `pending:<state>:%` literally (escaping SQL `LIKE` metacharacters and verifying the stored state matches `state` exactly).
-  - `save_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str, if_user_id: str | None = None) -> int`: Upserts token record using `INSERT ... ON DUPLICATE KEY UPDATE`. Accepts timezone-aware `datetime`, naive `datetime` (assumed UTC), ISO 8601 string, or unix timestamp, normalizing and persisting in UTC.
-  - `update_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str) -> int`: Updates access token, refresh token, UTC expiration date, and scope for a given `pilot_id`.
+  - `save_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str, if_user_id: str | None = None) -> int`: Upserts token record using `INSERT ... ON DUPLICATE KEY UPDATE`, resetting `is_valid = 1` and `invalid_reason = NULL`. Accepts timezone-aware `datetime`, naive `datetime` (assumed UTC), ISO 8601 string, or unix timestamp, normalizing and persisting in UTC.
+  - `update_token(pilot_id: int, access_token: str, refresh_token: str, expires_at: datetime | str | int | float, scope: str) -> int`: Updates access token, refresh token, UTC expiration date, and scope for a given `pilot_id` (and ensures `is_valid = 1`, `invalid_reason = NULL`).
+  - `mark_invalid(pilot_id: int, reason: str) -> int`: Marks a signed-in admin's token as invalid (`is_valid = 0`, `invalid_reason = reason`) so it is skipped during rotation until re-authorized.
+  - `mark_valid(pilot_id: int) -> int`: Marks a token as valid (`is_valid = 1`, `invalid_reason = NULL`).
   - `update_if_user_id(pilot_id: int, if_user_id: str) -> int`: Updates the Infinite Flight user UUID for a given `pilot_id`.
   - `set_pending(pilot_id: int, state: str, verifier: str) -> int`: Inserts or updates a pending PKCE state record formatted as `pending:<state>:<verifier>`.
   - `delete_token(pilot_id: int) -> int`: Deletes the token row for a given `pilot_id`.
 - **Domain Schema (`OAuthTokenRecord`):**
-  Pydantic model representing a token record with fields `pilot_id`, `access_token`, `refresh_token`, `expires_at` (timezone-aware UTC), `scope`, `if_user_id`, `created_at`, and `updated_at`. Includes `is_expired(buffer_seconds=60)` and `is_pending` helper properties.
+  Pydantic model representing a token record with fields `pilot_id`, `access_token`, `refresh_token`, `expires_at` (timezone-aware UTC), `scope`, `if_user_id`, `is_valid` (bool, default `True`), `invalid_reason` (`str | None`), `created_at`, and `updated_at`. Includes `is_expired(buffer_seconds=60)` and `is_pending` helper properties.
+
+#### `TokenManager` Specification (`app/services/token_manager.py`)
+Manages the lifecycle, rotation, validity tracking, and automatic refresh of the signed-in org admin token pool for Infinite Flight v3:
+
+- **Constructor:** `TokenManager(token_model: IFLiveTokensModel, *, client_id: str | None = None, auth_base_url: str = "https://api.infiniteflight.com/auth/v2", refresh_buffer_seconds: int = 60, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
+- **Public Methods:**
+  - `get_next_token() -> TokenLease`: Selects the next valid, non-pending admin token via round-robin rotation, refreshes if expiring within 60s, marks invalid & fails over to the next valid admin on `invalid_grant`/401, and returns `TokenLease(pilot_id, access_token)` (or raises `IFLiveAuthError` if no valid tokens remain).
+  - `get_access_token(pilot_id: int | None = None) -> str`: If `pilot_id` is provided, returns/refreshes that specific admin's token; if `None`, delegates to `get_next_token().access_token`.
+  - `mark_token_invalid(pilot_id: int, reason: str) -> None`: Marks a token invalid in MySQL (e.g., when `IFLiveClient` receives an unrecoverable 401).
+  - `get_pool_status() -> list[dict[str, Any]]`: Returns sanitized per-admin validity status (`pilot_id`, `if_user_id`, `is_valid`, `invalid_reason`, `expires_at`, `is_pending`) without exposing raw tokens.
+- **Error Handling (`IFLiveAuthError`):**
+  Defined in `app/core/exceptions.py` (and re-exported by `app/services/token_manager.py`). Raised with a descriptive message (and optional `error_code`, `status_code`, `pilot_id`) when no valid admin tokens are available or a targeted `pilot_id` refresh fails. Raw token values are never logged or included in exception messages.
 
 
 ### Rate Limit Handling (429)
@@ -151,16 +168,18 @@ OryxGate communicates directly with the shared MySQL database for pilot verifica
 | `status` | `int` | 1 = Active, 0 = Inactive |
 
 #### Table: `live_if_oauth_tokens`
-Stores the OAuth 2.0 PKCE tokens used to communicate with Infinite Flight v3. The primary administrative account is keyed by `pilot_id = 1`.
+Stores the OAuth 2.0 PKCE tokens for signed-in Organization Admins used to communicate with Infinite Flight v3. All valid admin rows (`is_valid = 1`) participate in round-robin key rotation.
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
-| `pilot_id` | `int (PK)` | Internal pilot database ID (e.g. `1` for Owner/Admin) |
+| `pilot_id` | `int (PK)` | Internal pilot database ID of the signed-in org admin |
 | `access_token` | `text` | Current IF v3 Bearer access token (or `pending:<state>:<verifier>`) |
 | `refresh_token`| `text` | OAuth2 offline refresh token |
 | `expires_at` | `datetime` | UTC expiration timestamp of the access token |
 | `scope` | `text` | Authorized scopes string |
 | `if_user_id` | `varchar(36)` | Infinite Flight user UUID |
+| `is_valid` | `tinyint(1)` | `1` = Valid/Active in rotation pool, `0` = Invalid/Revoked (needs re-auth) |
+| `invalid_reason` | `varchar(255)` | Nullable error reason when `is_valid = 0` (e.g. `invalid_grant`) |
 | `created_at` | `datetime` | Token creation timestamp |
 | `updated_at` | `datetime` | Last token refresh / update timestamp |
 
