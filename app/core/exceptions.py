@@ -13,6 +13,23 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger("oryxgate.exceptions")
 
+
+class IFLiveAuthError(Exception):
+    """Raised when Infinite Flight OAuth authentication or token refresh fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        status_code: int | None = None,
+        pilot_id: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.pilot_id = pilot_id
+
 HTTP_422: int = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 _STATUS_CODE_TO_ERROR_CODE: dict[int, str] = {

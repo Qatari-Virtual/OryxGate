@@ -60,9 +60,9 @@ Authorization: Bearer <GATEWAY_API_TOKEN>
 ```
 
 ### 2.2. Upstream Infinite Flight OAuth Decoupling
-Downstream clients do not pass or manage Infinite Flight OAuth tokens. OryxGate acts as a secure proxy using the master executive/owner account (`pilot_id = 1` in `live_if_oauth_tokens`) which has maximum organization permissions (`live:schedules.read`, `live:schedules.write`, `live:aircraft.read`, `live:organizations.read`).
+Downstream clients do not pass or manage Infinite Flight OAuth tokens. OryxGate acts as a secure proxy using a rotating pool of signed-in Organization Admin accounts in `live_if_oauth_tokens` (each with organization permissions: `live:schedules.read`, `live:schedules.write`, `live:aircraft.read`, `live:organizations.read`), scaling throughput as `signed_in_valid_admins × 20 req/min`.
 
-OryxGate automatically monitors and rotates this master token upstream. Downstream clients only need a valid `GATEWAY_API_TOKEN`.
+OryxGate automatically monitors, refreshes, and tracks validity (`is_valid`) for each admin token upstream, failing over automatically if any single admin's session is revoked. Downstream clients only need a valid `GATEWAY_API_TOKEN`.
 
 ### 2.3. Error Codes
 - `401 Unauthorized`: Missing or malformed `Authorization` header, or invalid token.

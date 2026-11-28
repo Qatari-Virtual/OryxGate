@@ -87,6 +87,14 @@ class Settings(BaseSettings):
         ...,
         description="Infinite Flight Live API v3 organization UUID.",
     )
+    if_client_id: str | None = Field(
+        default=None,
+        description="Infinite Flight Connect OAuth 2.0 client ID for v3 token refresh/PKCE flows.",
+    )
+    if_auth_base_url: str = Field(
+        default="https://api.infiniteflight.com/auth/v2",
+        description="Base URL for Infinite Flight Auth v2 OAuth endpoints.",
+    )
 
     # Crew Center Upstream Integration
     cc_api_key: SecretStr = Field(
