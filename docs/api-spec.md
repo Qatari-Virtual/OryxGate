@@ -245,6 +245,101 @@ Returns telemetry, persistence state, and schedule status for a single aircraft.
 - **Path Parameters:**
   - `registration_or_id`: Registration (e.g. `A7-APC` or `A7APC`) or aircraft UUID.
 
+#### `GET /api/v1/fleet/events`
+Returns recent state-transition and ACARS events detected across fusion polling cycles (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`).
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `since` (string, optional): ISO-8601 UTC timestamp; returns events strictly after this timestamp.
+  - `event_type` (string, optional): Filter by `TAKEOFF`, `LANDING`, `STOPPED_TOD`, or `RESUMED`.
+  - `limit` (integer, optional, default `100`, max `500`): Maximum number of events returned (ordered newest-first).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "count": 2,
+    "events": [
+      {
+        "event_id": "evt_01hxyz901",
+        "event_type": "TAKEOFF",
+        "occurred_at": "2026-11-28T16:42:10Z",
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "flight_id": "890d7973-c603-455b-bf92-49eeceb1e227",
+        "callsign": "QTR101",
+        "pilot": {
+          "user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+          "username": "Ayush"
+        },
+        "telemetry": {
+          "latitude": 25.2731,
+          "longitude": 51.6081,
+          "altitude": 1850,
+          "ground_speed": 168.0
+        }
+      }
+    ]
+  }
+}
+```
+
+#### `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`
+Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:schedules.write` via the rotating admin token pool).
+- **Auth Required:** Yes (`write` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA`) or aircraft UUID.
+- **Request Body:**
+```json
+{
+  "pilot_if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+  "schedule_id": "7df12345-0000-0000-0000-000000000001",
+  "callsign": "QTR101",
+  "origin_icao": "OTHH",
+  "destination_icao": "EGLL"
+}
+```
+  *(Note: `schedule_id`, `callsign`, `origin_icao`, and `destination_icao` are optional when claiming an existing open schedule or creating an ad-hoc assignment.)*
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "schedule_id": "7df12345-0000-0000-0000-000000000001",
+    "assigned_pilot_if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+    "status": "CLAIMED"
+  }
+}
+```
+- **Error Responses:** `404 AIRCRAFT_NOT_FOUND`, `409 AIRCRAFT_ALREADY_CLAIMED`.
+
+#### `POST /api/v1/fleet/aircraft/{registration_or_id}/release`
+Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
+- **Auth Required:** Yes (`write` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA`) or aircraft UUID.
+- **Request Body:**
+```json
+{
+  "pilot_if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+  "schedule_id": "7df12345-0000-0000-0000-000000000001",
+  "reason": "Pilot released aircraft"
+}
+```
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "released_schedule_id": "7df12345-0000-0000-0000-000000000001",
+    "status": "AVAILABLE"
+  }
+}
+```
+
 ---
 
 ### 3.3. Flights & Routes
@@ -303,6 +398,128 @@ Returns mapping of aircraft names and ICAO types to Crew Center database IDs.
     "A35K": 18,
     "B77W": 2,
     "B789": 7
+  }
+}
+```
+
+---
+
+### 3.5. Pilots & Flight History
+
+#### `GET /api/v1/pilots/{identifier}`
+Resolves a VA pilot by internal `pilot_id`, `discord_id`, `if_user_id` (UUID), or `callsign`, and includes their current live flight/position if active.
+- **Auth Required:** Yes (`read` scope)
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 42,
+    "callsign": "QRV101",
+    "name": "Pilot Name",
+    "if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+    "discord_id": "123456789012345678",
+    "is_flying": true,
+    "current_flight": {
+      "flight_id": "890d7973-c603-455b-bf92-49eeceb1e227",
+      "registration": "A7-APA",
+      "callsign": "QTR101",
+      "stopped_at_tod": false,
+      "telemetry": {
+        "latitude": 25.2609,
+        "longitude": 51.5651,
+        "altitude": 38000,
+        "ground_speed": 472.5,
+        "heading": 135.0
+      }
+    }
+  }
+}
+```
+- **Error Responses:** `404 PILOT_NOT_FOUND`.
+
+#### `GET /api/v1/pilots/{if_user_id}/flights`
+Returns recent and active flights for an Infinite Flight user UUID (combining cached IF v2 `/users/{userId}/flights` history with live multiplayer takeoff state). Used by downstream 2-leg takeoff enforcers to verify whether a pilot took off within a given window.
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `since` (string, optional): ISO-8601 UTC timestamp to filter flights started/taken off at or after `since`.
+  - `limit` (integer, optional, default `20`, max `100`): Maximum flights to return.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+    "count": 1,
+    "flights": [
+      {
+        "flight_id": "890d7973-c603-455b-bf92-49eeceb1e227",
+        "session_id": "7e5dcd44-1fb7-42f0-bc5e-2c5f9b4c1d10",
+        "callsign": "QTR101",
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "origin_icao": "OTHH",
+        "destination_icao": "EGLL",
+        "created_at": "2026-11-28T15:10:00Z",
+        "is_active": true,
+        "has_taken_off": true,
+        "takeoff_at": "2026-11-28T15:24:30Z"
+      }
+    ]
+  }
+}
+```
+
+#### `POST /api/v1/pilots/identify`
+Identifies and links a pilot record using Infinite Flight Community username, `if_user_id`, or `discord_id`.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:**
+```json
+{
+  "ifc_username": "PilotAhmed",
+  "if_user_id": null,
+  "discord_id": "123456789012345678"
+}
+```
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 42,
+    "callsign": "QRV101",
+    "if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+    "ifc_username": "PilotAhmed",
+    "matched_by": "ifc_username"
+  }
+}
+```
+
+---
+
+### 3.6. Infinite Flight Admin OAuth Pool
+
+#### `GET /api/v1/auth/if/status`
+Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
+- **Auth Required:** Yes (`admin` scope)
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "valid_admins": 3,
+    "total_admins": 4,
+    "effective_rpm_limit": 60,
+    "admins": [
+      {
+        "pilot_id": 10,
+        "if_user_id": "uuid-10",
+        "is_valid": true,
+        "invalid_reason": null,
+        "is_pending": false,
+        "expires_at": "2026-11-28T19:00:00Z",
+        "is_expired": false
+      }
+    ]
   }
 }
 ```
