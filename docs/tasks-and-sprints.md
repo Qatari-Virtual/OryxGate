@@ -25,6 +25,7 @@ flowchart TD
         T2_1 --> T2_2["2.2 live_if_oauth_tokens Model & Validity"]
         T2_2 --> T2_3["2.3 TokenManager Pool & Rotation"]
         T2_3 --> T2_4["2.4 Token Manager Integration Tests"]
+        T2_3 --> T2_5["2.5 Admin PKCE & Pool Status Routes"]
     end
 
     subgraph Sprint3 ["Sprint 3: Upstream Clients & Cache"]
@@ -49,22 +50,25 @@ flowchart TD
         T4_7 --> T5_1["5.1 GET /api/v1/fleet/live (15s Debounce)"]
         T5_1 --> T5_2["5.2 GET /api/v1/fleet/stopped"]
         T5_1 --> T5_3["5.3 GET /api/v1/fleet/aircraft/{id}"]
-        T3_3 --> T5_4["5.4 GET /api/v1/flights/{id}/route"]
+        T5_1 --> T5_7["5.7 GET /api/v1/fleet/events"]
+        T3_2 --> T5_8["5.8 POST .../claim & .../release"]
+        T3_3 --> T5_4["5.4 GET /flights/{id}/route & flightplan"]
         T3_1 --> T5_5["5.5 Cache Stats & Invalidate Routes"]
-        T5_2 & T5_3 & T5_4 & T5_5 --> T5_6["5.6 Fleet REST E2E Tests"]
+        T5_2 & T5_3 & T5_4 & T5_5 & T5_7 & T5_8 --> T5_6["5.6 Fleet REST E2E Tests"]
     end
 
     subgraph Sprint6 ["Sprint 6: Crew Center & Pilot Endpoints"]
         T3_4 --> T6_1["6.1 POST /api/v1/pireps"]
         T3_4 --> T6_2["6.2 GET /api/v1/aircraft/catalog"]
-        T2_1 --> T6_3["6.3 Pilot Lookup & Identification Routes"]
+        T2_1 & T3_3 --> T6_3["6.3 Pilot Lookup, Flights & Identify"]
         T6_1 & T6_2 & T6_3 --> T6_4["6.4 PIREP & Pilot E2E Tests"]
     end
 
     subgraph Sprint7 ["Sprint 7: Live Verification & Cutover"]
         T5_6 & T6_4 --> T7_1["7.1 Live Audit CLI (verify_live.py)"]
         T7_1 --> T7_2["7.2 Snapshot Capture Tool (capture_snapshot.py)"]
-        T7_2 --> T7_3["7.3 Discord Bot Oryxie Cutover & Verification"]
+        T5_6 & T6_4 --> T7_3["7.3 Dev Verification Web UI (OryxGate vs IF Live)"]
+        T7_2 & T7_3 --> T7_4["7.4 Discord Bot Oryxie Cutover & Verification"]
     end
 ```
 
@@ -72,7 +76,7 @@ flowchart TD
 
 ## 3. Sprint Breakdown & Task Details
 
-### 🏃 Sprint 1: Foundation, Settings, & Gateway Authentication
+### ✅ Sprint 1: Foundation, Settings, & Gateway Authentication
 **Goal:** Create a runnable, container-ready FastAPI skeleton with environment validation, security middleware, and verified health endpoints.
 
 #### `TASK-1.1`: Package Management & Tooling Configuration
@@ -114,7 +118,7 @@ flowchart TD
 
 ---
 
-### 🏃 Sprint 2: Database Layer & Multi-Admin OAuth Pool
+### 🏃 Sprint 2: Database Layer & Multi-Admin OAuth Pool (`TASK-2.1`–`2.4` ✅, `TASK-2.5` pending)
 **Goal:** Connect to the shared MySQL database and implement self-healing multi-admin OAuth token management, validity tracking, and key rotation for Infinite Flight v3 (scaling throughput as `valid_admins * 20 req/min` for Pro users).
 
 #### `TASK-2.1`: Asynchronous MySQL Connection Pool (`app/upstream/database.py`)
@@ -268,11 +272,11 @@ flowchart TD
   - Matches `A7-APC` and `A7APC`.
   - Non-existent aircraft returns standard `404 Not Found` JSON envelope.
 
-#### `TASK-5.4`: Flight Route Breadcrumbs Endpoint (`GET /api/v1/flights/{flight_id}/route`)
-- **Description:** Implement proxy route to fetch and cache (TTL 60s) breadcrumbs for a specific flight.
+#### `TASK-5.4`: Flight Route & Flight Plan Endpoints (`GET /api/v1/flights/{flight_id}/route`, `/flightplan`)
+- **Description:** Implement proxy routes to fetch and cache (TTL 60s) route breadcrumbs and active filed flight plans (waypoints) for a specific flight.
 - **Dependencies:** `TASK-3.3`, `TASK-3.1`.
 - **Acceptance Criteria (AC):**
-  - Serves route breadcrumb points from cache when queried repeatedly within 60s.
+  - Serves route breadcrumb points and flight plan waypoints from cache when queried repeatedly within 60s.
 
 #### `TASK-5.5`: Cache Management Routes (`GET /api/v1/cache/stats`, `POST /api/v1/cache/invalidate`)
 - **Description:** Implement metrics inspection and admin cache eviction.
@@ -281,9 +285,21 @@ flowchart TD
   - Stats display hits, misses, and hit ratio accurately.
   - Invalidate requires `admin` scope and forces next read to re-poll upstream.
 
+#### `TASK-5.7`: Fleet Events Endpoint (`GET /api/v1/fleet/events`)
+- **Description:** Implement route returning state-transition and ACARS events detected across fusion polling cycles (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`), with `since`, `event_type`, and `limit` filters.
+- **Dependencies:** `TASK-5.1`.
+- **Acceptance Criteria (AC):**
+  - Returns newest-first events matching `since` and `event_type` filters.
+
+#### `TASK-5.8`: Aircraft Claim & Release Endpoints (`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`, `/release`)
+- **Description:** Implement write-scoped routes to claim an organization aircraft / assign crew to an IF v3 schedule and release an active claim via the rotating admin token pool.
+- **Dependencies:** `TASK-3.2`, `TASK-1.3`.
+- **Acceptance Criteria (AC):**
+  - Requires `write` scope; updates IF v3 schedule assignment and returns `404`/`409` on invalid or already-claimed aircraft.
+
 #### `TASK-5.6`: Fleet REST API E2E Tests (`tests/e2e/test_fleet_api.py`)
-- **Description:** Full endpoint test suite asserting status codes, envelopes, and debounce behavior.
-- **Dependencies:** `TASK-5.1` through `TASK-5.5`.
+- **Description:** Full endpoint test suite asserting status codes, envelopes, debounce behavior, fleet events, and claim/release flows.
+- **Dependencies:** `TASK-5.1` through `TASK-5.8`.
 - **Acceptance Criteria (AC):**
   - All E2E route tests pass cleanly.
 
@@ -305,11 +321,11 @@ flowchart TD
 - **Acceptance Criteria (AC):**
   - Returns JSON dictionary mapping (e.g. `{"A359": 14}`).
 
-#### `TASK-6.3`: Pilot Lookup & Identification Routes (`GET /api/v1/pilots/*`, `POST /api/v1/pilots/identify`)
-- **Description:** Implement pilot retrieval by callsign, Discord ID, or multi-method nickname matching.
-- **Dependencies:** `TASK-2.1`.
+#### `TASK-6.3`: Pilot Lookup, Flight History & Identification Routes (`GET /api/v1/pilots/{identifier}`, `GET /api/v1/pilots/{if_user_id}/flights`, `POST /api/v1/pilots/identify`)
+- **Description:** Implement pilot retrieval by `pilot_id`, `discord_id`, `if_user_id`, or `callsign` (including active flight state), recent/active IF flight history with takeoff timestamps (`since`, `limit`), and multi-method pilot identification/linking (`write` scope).
+- **Dependencies:** `TASK-2.1`, `TASK-3.3`.
 - **Acceptance Criteria (AC):**
-  - Correctly identifies active pilots and returns transfer hours, status, and linked accounts.
+  - Correctly identifies active pilots, returns current flight telemetry or `404 PILOT_NOT_FOUND`, and filters IF flight history by `since` for takeoff verification.
 
 #### `TASK-6.4`: PIREP & Pilot Routes E2E Tests (`tests/e2e/test_pireps_pilots.py`)
 - **Description:** End-to-end tests mocking Crew Center and database queries.
@@ -334,9 +350,18 @@ flowchart TD
 - **Acceptance Criteria (AC):**
   - Dumps valid JSON fixtures usable for automated regression testing.
 
-#### `TASK-7.3`: Oryxie Discord Bot Integration & Cutover
+#### `TASK-7.3`: Developer Verification Web UI (`dev-ui/` or `GET /dev`)
+- **Description:** Build a lightweight, dev-only single-page frontend (e.g., static HTML/JS or minimal Vite app) to visually verify OryxGate against `live.infiniteflight.com` and test every API action end-to-end.
+- **Dependencies:** `TASK-5.6`, `TASK-6.4`, `TASK-2.5`.
+- **Acceptance Criteria (AC):**
+  - **Live Fleet & IF Live Diff View:** Displays `/api/v1/fleet/live`, `/stopped`, and `/events` alongside direct `https://live.infiniteflight.com/?flightId=<v2_flight_id>` deep-links, highlighting coordinate/speed deltas, Pass 1/Pass 2 match reasons, and TOD holds.
+  - **Action & Endpoint Runner:** Interactive forms/buttons for all actions (`claim`, `release`, `POST /pireps`, `pilots/identify`, `pilots/{if_user_id}/flights`, `cache/invalidate`, `force_refresh`, `auth/if/status`) with bearer token input.
+  - **Failure Diagnostics:** Shows exact HTTP status, latency, `request_id`, and upstream layer attribution (Gateway Auth vs. IF v3 Token Pool vs. IF v2 vs. Crew Center vs. MySQL) so issues can be pinpointed immediately.
+  - **Safety Guardrail:** Disabled by default in production (enabled only via `APP_ENV=development` or a dedicated dev flag).
+
+#### `TASK-7.4`: Oryxie Discord Bot Integration & Cutover
 - **Description:** Update Oryxie Discord bot HTTP client to query OryxGate `/api/v1/fleet/*` instead of direct IF APIs.
-- **Dependencies:** `TASK-5.6`, `TASK-7.1`.
+- **Dependencies:** `TASK-5.6`, `TASK-7.1`, `TASK-7.3`.
 - **Acceptance Criteria (AC):**
   - Discord `/fleet` and `/stopped` slash commands render instantaneously ($< 100\text{ms}$).
   - Upstream IF API 429 rate limits drop to zero.

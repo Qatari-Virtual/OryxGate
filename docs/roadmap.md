@@ -29,15 +29,20 @@ flowchart LR
 
 ---
 
-## Phase 2: Upstream Clients & In-Memory Caching
+## Phase 2: Database, OAuth Pool, Upstream Clients & Caching
 
-**Objective:** Build resilient, auto-reconnecting async clients for Infinite Flight v2 & v3 with rate-limit protection.
+**Objective:** Connect to the shared MySQL database, manage the rotating multi-admin Infinite Flight v3 OAuth pool, and build resilient async clients for IF v2, IF v3, and Crew Center shielded by an in-memory TTL cache.
 
-- [ ] Write integration test fixtures mocking IF v2 and v3 responses using `respx` / `aioresponses`.
+- [x] Implement `app/upstream/database.py` (`DatabaseManager` async MySQL pool with automatic reconnection).
+- [x] Implement `app/models/oauth.py` (`IFLiveTokensModel` with multi-admin validity tracking) and `app/services/token_manager.py` (rotation, auto-refresh, failover).
+- [x] Author database and `TokenManager` unit/integration tests (`tests/integration/test_database.py`, `tests/integration/test_token_manager.py`).
+- [ ] Implement `app/api/v1/auth.py` (admin PKCE login/callback and `GET /api/v1/auth/if/status`, `TASK-2.5`).
+- [ ] Write integration test fixtures mocking IF v2, IF v3, and Crew Center responses using `respx` / `aioresponses`.
 - [ ] Test 429 rate-limit backoff handling and retry behavior.
-- [ ] Implement `app/upstream/if_live_client.py` (v3 client + master OAuth token management using `live_if_oauth_tokens`).
-- [ ] Implement `app/upstream/if_v2_client.py` (v2 public API client with `orjson` high-throughput parsing).
 - [ ] Implement `app/core/cache.py` (generic async in-memory TTL cache with locking to prevent thundering herd).
+- [ ] Implement `app/upstream/if_v3_client.py` (v3 client wired to `TokenManager`).
+- [ ] Implement `app/upstream/if_v2_client.py` (v2 public API client with `orjson` high-throughput parsing).
+- [ ] Implement `app/upstream/crew_center.py` (Crew Center PHP API client).
 
 ---
 
@@ -64,27 +69,30 @@ flowchart LR
 - [ ] Implement `GET /api/v1/fleet/live` (with `force_refresh` admin guardrail and 15s debounce).
 - [ ] Implement `GET /api/v1/fleet/stopped` (stateless telemetry view of stopped airframes).
 - [ ] Implement `GET /api/v1/fleet/aircraft/{registration_or_id}`.
-- [ ] Implement `GET /api/v1/flights/{flight_id}/route`.
+- [ ] Implement `GET /api/v1/fleet/events` (state-transition & ACARS events: `TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`).
+- [ ] Implement `POST /api/v1/fleet/aircraft/{registration_or_id}/claim` and `POST /api/v1/fleet/aircraft/{registration_or_id}/release`.
+- [ ] Implement `GET /api/v1/flights/{flight_id}/route` and `GET /api/v1/flights/{flight_id}/flightplan`.
 - [ ] Implement `GET /api/v1/cache/stats` and `POST /api/v1/cache/invalidate`.
 
 ---
 
-## Phase 5: Crew Center & Database Wrappers
+## Phase 5: Crew Center & Pilot Endpoints
 
-**Objective:** Centralize PIREP submission, aircraft catalog resolution, and pilot identification.
+**Objective:** Centralize PIREP submission, aircraft catalog resolution, pilot identification, and flight history.
 
-- [ ] Author unit and integration tests for Crew Center submission and MySQL queries.
-- [ ] Implement `app/upstream/crew_center.py` and `app/upstream/database.py`.
+- [ ] Author unit and integration tests for Crew Center submission and pilot/MySQL queries.
 - [ ] Implement `POST /api/v1/pireps`.
 - [ ] Implement `GET /api/v1/aircraft/catalog`.
-- [ ] Implement `GET /api/v1/pilots/*` and `POST /api/v1/pilots/identify`.
+- [ ] Implement `GET /api/v1/pilots/{identifier}`, `GET /api/v1/pilots/{if_user_id}/flights`, and `POST /api/v1/pilots/identify`.
 
 ---
 
-## Phase 6: Downstream Integration & Verification
+## Phase 6: Live Verification Tooling & Downstream Integration
 
-**Objective:** Connect the Oryxie Discord Bot and WebApp backend to OryxGate.
+**Objective:** Verify OryxGate end-to-end against `live.infiniteflight.com` and connect the Oryxie Discord Bot and WebApp backend.
 
+- [ ] Build the CLI audit & snapshot tools (`scripts/verify_live.py`, `scripts/capture_snapshot.py`).
+- [ ] Build the dev-only Verification Web UI (`TASK-7.3`) to inspect live fleet diffs against `live.infiniteflight.com` and test all API actions/diagnostics interactively.
 - [ ] Switch Oryxie Discord bot from direct `IFLiveManager` to querying OryxGate REST endpoints.
 - [ ] Validate Discord bot latency reduction and zero rate-limit errors.
 - [ ] Provide OpenAPI JSON / Swagger schema to the WebApp frontend team for polling `/api/v1/fleet/live`.

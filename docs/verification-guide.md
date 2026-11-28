@@ -140,3 +140,12 @@ To ensure heuristic changes don't introduce regressions, real-world session payl
    - Ground aircraft are never classified as airborne.
    - Stopped aircraft at TOD are identified with zero false positives.
    - Ground speed for stopped aircraft drops cleanly to `0.0`.
+
+---
+
+## 6. Developer Verification Web UI (`TASK-7.3`)
+
+In addition to `scripts/verify_live.py`, a lightweight, dev-only web interface (`dev-ui/` or `GET /dev`, enabled only in development mode) provides an interactive test bench to:
+- **Compare OryxGate vs. `live.infiniteflight.com`:** Inspect fused `/api/v1/fleet/live`, `/stopped`, and `/events` side-by-side with direct `https://live.infiniteflight.com/?flightId=<v2_flight_id>` deep-links, Pass 1/Pass 2 match metadata, and coordinate/speed deltas.
+- **Test All Actions End-to-End:** Trigger read and write endpoints (`claim`, `release`, `POST /pireps`, `pilots/identify`, `pilots/{if_user_id}/flights`, `cache/invalidate`, `force_refresh`, `auth/if/status`) with a configured bearer token.
+- **Pinpoint Failures:** Inspect raw status codes, latency, `request_id`, and structured error envelopes to isolate whether an issue is in Gateway Auth, the IF v3 OAuth pool, IF v2, Crew Center PHP, or MySQL.
