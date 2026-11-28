@@ -498,6 +498,63 @@ Identifies and links a pilot record using Infinite Flight Community username, `i
 
 ### 3.6. Infinite Flight Admin OAuth Pool
 
+#### `GET /api/v1/auth/if/login`
+Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Connect for an organization admin. Generates a cryptographic `state` and `code_verifier`, stores the pending flow in `live_if_oauth_tokens`, and returns (or optionally redirects to) the authorization URL.
+- **Auth Required:** Yes (`admin` scope)
+- **Query Parameters:**
+  - `pilot_id` (int, required, `> 0`): Pilot ID of the organization admin being authorized.
+  - `redirect_uri` (string, optional): Override callback URL. Defaults to the gateway's `/api/v1/auth/if/callback` URL.
+  - `redirect` (bool, optional, default `false`): When `true`, responds with `307 Temporary Redirect` to `authorization_url` instead of JSON.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 10,
+    "state": "random_urlsafe_state",
+    "authorization_url": "https://api.infiniteflight.com/auth/v2/connect/authorize?client_id=...&response_type=code&..."
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:00Z",
+    "request_id": "req_12345"
+  }
+}
+```
+- **Error Responses:**
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+  - `422 Unprocessable Entity`: Missing or invalid `pilot_id`.
+  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
+
+#### `GET /api/v1/auth/if/callback`
+OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates `state` against stored pending flows (rejecting unknown or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
+- **Auth Required:** No (authenticated via single-use cryptographic `state`)
+- **Query Parameters:**
+  - `code` (string, required unless `error` is present): Authorization code from Infinite Flight Connect.
+  - `state` (string, required unless `error` is present): CSRF/PKCE state parameter.
+  - `error` (string, optional): OAuth error code returned by Infinite Flight Connect.
+  - `error_description` (string, optional): Human-readable OAuth error description.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 10,
+    "if_user_id": "uuid-10",
+    "scope": "openid profile offline_access",
+    "expires_at": "2026-11-28T20:00:00Z",
+    "is_valid": true
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:05Z",
+    "request_id": "req_12346"
+  }
+}
+```
+- **Error Responses:**
+  - `400 Bad Request`: OAuth error returned by provider, missing `code`/`state`, invalid/unknown `state`, or expired pending `state`.
+  - `502 Bad Gateway`: Upstream `/connect/token` exchange failed or returned an invalid payload.
+  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
+
 #### `GET /api/v1/auth/if/status`
 Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
 - **Auth Required:** Yes (`admin` scope)
@@ -520,6 +577,12 @@ Returns the health and validity status of all signed-in organization admin token
         "is_expired": false
       }
     ]
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:10Z",
+    "request_id": "req_12347"
   }
 }
 ```
+- **Error Responses:**
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
