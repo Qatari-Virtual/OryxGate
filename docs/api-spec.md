@@ -499,7 +499,7 @@ Identifies and links a pilot record using Infinite Flight Community username, `i
 ### 3.6. Infinite Flight Admin OAuth Pool
 
 #### `GET /api/v1/auth/if/login`
-Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Connect for an organization admin. Generates a cryptographic `state` and `code_verifier`, stores the pending flow in `live_if_oauth_tokens`, and returns (or optionally redirects to) the authorization URL.
+Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Connect for an organization admin. Generates a cryptographic `state` and `code_verifier`, stages the pending flow non-destructively in memory (without overwriting any existing active token in `live_if_oauth_tokens`), and returns (or optionally redirects to) the authorization URL.
 - **Auth Required:** Yes (`admin` scope)
 - **Query Parameters:**
   - `pilot_id` (int, required, `> 0`): Pilot ID of the organization admin being authorized.
@@ -526,7 +526,7 @@ Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Con
   - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
 
 #### `GET /api/v1/auth/if/callback`
-OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates `state` against stored pending flows (rejecting unknown or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
+OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates and consumes the single-use `state` from the staged pending flows (rejecting unknown, replayed, or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
 - **Auth Required:** No (authenticated via single-use cryptographic `state`)
 - **Query Parameters:**
   - `code` (string, required unless `error` is present): Authorization code from Infinite Flight Connect.

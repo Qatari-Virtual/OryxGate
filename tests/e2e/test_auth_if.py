@@ -13,7 +13,12 @@ import pytest
 import respx
 from httpx import ASGITransport, AsyncClient
 
-from app.api.v1.auth import get_token_manager, get_token_model
+from app.api.v1.auth import (
+    PendingPKCEStore,
+    get_pending_pkce_store,
+    get_token_manager,
+    get_token_model,
+)
 from app.config import Settings
 from app.main import create_app
 from app.models.oauth import OAuthTokenRecord, normalize_utc_datetime
@@ -120,7 +125,15 @@ def token_model() -> InMemoryTokenModel:
 
 
 @pytest.fixture
-async def if_auth_client(token_model: InMemoryTokenModel) -> AsyncIterator[AsyncClient]:
+def pending_store() -> PendingPKCEStore:
+    return PendingPKCEStore()
+
+
+@pytest.fixture
+async def if_auth_client(
+    token_model: InMemoryTokenModel,
+    pending_store: PendingPKCEStore,
+) -> AsyncIterator[AsyncClient]:
     settings = _make_settings()
     app = create_app(settings=settings)
     manager = TokenManager(
@@ -130,6 +143,7 @@ async def if_auth_client(token_model: InMemoryTokenModel) -> AsyncIterator[Async
     )
     app.dependency_overrides[get_token_model] = lambda: token_model
     app.dependency_overrides[get_token_manager] = lambda: manager
+    app.dependency_overrides[get_pending_pkce_store] = lambda: pending_store
 
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -193,8 +207,9 @@ async def test_if_login_missing_client_id_returns_503(token_model: InMemoryToken
 async def test_if_login_generates_pkce_and_stores_pending(
     if_auth_client: AsyncClient,
     token_model: InMemoryTokenModel,
+    pending_store: PendingPKCEStore,
 ) -> None:
-    """Login generates S256 PKCE challenge, stores pending state, and returns authorize URL."""
+    """Login generates S256 PKCE challenge, stages pending state, and returns authorize URL."""
     resp = await if_auth_client.get(
         "/api/v1/auth/if/login",
         params={"pilot_id": 42},
@@ -208,13 +223,12 @@ async def test_if_login_generates_pkce_and_stores_pending(
     state = data["state"]
     auth_url = data["authorization_url"]
 
-    pending = await token_model.get_pending_by_state(state)
+    pending = pending_store.peek(state)
     assert pending is not None
-    assert pending["pilot_id"] == 42
-    record = OAuthTokenRecord.model_validate(pending)
-    assert record.is_pending is True
-    assert record.pending_state == state
-    assert record.pending_verifier is not None
+    assert pending.pilot_id == 42
+    assert pending.state == state
+    assert pending.verifier
+    assert await token_model.get_by_pilot_id(42) is None
 
     parsed = urlparse(auth_url)
     assert parsed.scheme == "https"
@@ -229,12 +243,50 @@ async def test_if_login_generates_pkce_and_stores_pending(
 
     expected_challenge = (
         base64.urlsafe_b64encode(
-            hashlib.sha256(record.pending_verifier.encode("ascii")).digest()
+            hashlib.sha256(pending.verifier.encode("ascii")).digest()
         )
         .rstrip(b"=")
         .decode("ascii")
     )
     assert qs["code_challenge"] == [expected_challenge]
+
+
+async def test_if_login_does_not_overwrite_existing_valid_token(
+    if_auth_client: AsyncClient,
+    token_model: InMemoryTokenModel,
+) -> None:
+    """Wrong or abandoned /login must not clobber an existing active admin token row."""
+    await token_model.save_token(
+        pilot_id=10,
+        access_token="active_access_tok_10",
+        refresh_token="active_refresh_tok_10",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        scope="openid profile offline_access",
+        if_user_id="if-user-uuid-10",
+    )
+
+    resp = await if_auth_client.get(
+        "/api/v1/auth/if/login",
+        params={"pilot_id": 10},
+        headers={"Authorization": "Bearer admin_token_master"},
+    )
+    assert resp.status_code == 200
+
+    # Active token row remains intact and admin stays in rotation pool
+    stored = await token_model.get_by_pilot_id(10)
+    assert stored is not None
+    assert stored["access_token"] == "active_access_tok_10"
+    assert stored["refresh_token"] == "active_refresh_tok_10"
+    assert stored["is_valid"] is True
+
+    status_resp = await if_auth_client.get(
+        "/api/v1/auth/if/status",
+        headers={"Authorization": "Bearer admin_token_master"},
+    )
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()["data"]
+    assert status_data["valid_admins"] == 1
+    assert status_data["effective_rpm_limit"] == 20
 
 
 async def test_if_login_redirect_true_returns_307(if_auth_client: AsyncClient) -> None:
@@ -260,6 +312,7 @@ async def test_if_login_redirect_true_returns_307(if_auth_client: AsyncClient) -
 async def test_if_callback_exchanges_code_and_activates_admin(
     if_auth_client: AsyncClient,
     token_model: InMemoryTokenModel,
+    pending_store: PendingPKCEStore,
 ) -> None:
     """Full PKCE flow persists token with is_valid=True and updates pool status."""
     login_resp = await if_auth_client.get(
@@ -268,9 +321,9 @@ async def test_if_callback_exchanges_code_and_activates_admin(
         headers={"Authorization": "Bearer admin_token_master"},
     )
     state = login_resp.json()["data"]["state"]
-    pending_row = await token_model.get_pending_by_state(state)
-    assert pending_row is not None
-    verifier = OAuthTokenRecord.model_validate(pending_row).pending_verifier
+    pending_flow = pending_store.peek(state)
+    assert pending_flow is not None
+    verifier = pending_flow.verifier
 
     route = respx.post(IF_TOKEN_URL).mock(
         return_value=httpx.Response(
@@ -339,11 +392,15 @@ async def test_if_callback_invalid_state_returns_400(if_auth_client: AsyncClient
 
 async def test_if_callback_expired_state_returns_400(
     if_auth_client: AsyncClient,
-    token_model: InMemoryTokenModel,
+    pending_store: PendingPKCEStore,
 ) -> None:
     """Pending PKCE state older than 15 minutes is rejected with 400 Bad Request."""
-    await token_model.set_pending(pilot_id=99, state="stale_state", verifier="stale_verifier")
-    token_model.rows[99]["expires_at"] = datetime.now(UTC) - timedelta(minutes=20)
+    pending_store.create(
+        pilot_id=99,
+        state="stale_state",
+        verifier="stale_verifier",
+        created_at=datetime.now(UTC) - timedelta(minutes=20),
+    )
 
     resp = await if_auth_client.get(
         "/api/v1/auth/if/callback",
@@ -351,6 +408,46 @@ async def test_if_callback_expired_state_returns_400(
     )
     assert resp.status_code == 400
     assert "expired" in resp.json()["error"]["message"].lower()
+
+
+@respx.mock
+async def test_if_callback_state_is_single_use(
+    if_auth_client: AsyncClient,
+) -> None:
+    """Replaying a consumed PKCE state on /callback is rejected with 400 Bad Request."""
+    login_resp = await if_auth_client.get(
+        "/api/v1/auth/if/login",
+        params={"pilot_id": 15},
+        headers={"Authorization": "Bearer admin_token_master"},
+    )
+    state = login_resp.json()["data"]["state"]
+
+    respx.post(IF_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "access_tok_15",
+                "refresh_token": "refresh_tok_15",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "scope": "openid profile offline_access",
+                "sub": "if-user-uuid-15",
+            },
+        )
+    )
+
+    first = await if_auth_client.get(
+        "/api/v1/auth/if/callback",
+        params={"code": "auth_code_15", "state": state},
+    )
+    assert first.status_code == 200
+
+    replay = await if_auth_client.get(
+        "/api/v1/auth/if/callback",
+        params={"code": "auth_code_15", "state": state},
+    )
+    assert replay.status_code == 400
+    assert replay.json()["error"]["code"] == "BAD_REQUEST"
 
 
 async def test_if_callback_missing_params_or_provider_error_returns_400(

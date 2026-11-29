@@ -4,6 +4,7 @@ import base64
 import hashlib
 import logging
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import urlencode
@@ -17,7 +18,7 @@ from app.config import Settings, get_settings
 from app.core.exceptions import current_iso_timestamp, get_request_id
 from app.core.security import CallerContext, require_admin
 from app.models.health import ResponseMeta
-from app.models.oauth import IFLiveTokensModel, OAuthTokenRecord
+from app.models.oauth import IFLiveTokensModel
 from app.services.token_manager import TokenManager
 from app.upstream.database import DatabaseManager
 
@@ -129,6 +130,75 @@ def get_token_manager(
     )
     request.app.state.token_manager = manager
     return manager
+
+
+@dataclass(slots=True, frozen=True)
+class PendingPKCEFlow:
+    """In-memory staged PKCE authorization state."""
+
+    pilot_id: int
+    state: str
+    verifier: str
+    created_at: datetime
+
+
+class PendingPKCEStore:
+    """Non-destructive, single-use in-memory store for pending PKCE OAuth flows."""
+
+    def __init__(self, ttl_seconds: int = PKCE_STATE_TTL_SECONDS) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._flows: dict[str, PendingPKCEFlow] = {}
+
+    def _prune_expired(self, now: datetime) -> None:
+        expired_keys = [
+            key
+            for key, flow in self._flows.items()
+            if (now - flow.created_at).total_seconds() > self._ttl_seconds
+        ]
+        for key in expired_keys:
+            self._flows.pop(key, None)
+
+    def create(
+        self,
+        *,
+        pilot_id: int,
+        state: str,
+        verifier: str,
+        created_at: datetime | None = None,
+    ) -> PendingPKCEFlow:
+        """Stage a pending PKCE flow without mutating persistent token storage."""
+        now = datetime.now(UTC)
+        self._prune_expired(now)
+        flow = PendingPKCEFlow(
+            pilot_id=pilot_id,
+            state=state,
+            verifier=verifier,
+            created_at=created_at or now,
+        )
+        self._flows[state] = flow
+        return flow
+
+    def peek(self, state: str) -> PendingPKCEFlow | None:
+        """Inspect a staged PKCE flow by state without consuming it."""
+        return self._flows.get(state)
+
+    def consume(self, state: str) -> PendingPKCEFlow | None:
+        """Atomically pop and return a staged PKCE flow for single-use callback validation."""
+        for key in list(self._flows.keys()):
+            if secrets.compare_digest(key, state):
+                return self._flows.pop(key, None)
+        return None
+
+
+def get_pending_pkce_store(request: Request) -> PendingPKCEStore:
+    """Resolve or lazily initialize the PendingPKCEStore bound to app.state."""
+    store: PendingPKCEStore | None = getattr(request.app.state, "pending_pkce_store", None)
+    if store is not None:
+        return store
+
+    store = PendingPKCEStore(ttl_seconds=PKCE_STATE_TTL_SECONDS)
+    request.app.state.pending_pkce_store = store
+    return store
 
 
 def _require_if_client_id(settings: Settings) -> str:
@@ -247,13 +317,13 @@ async def _exchange_authorization_code(
     "/login",
     response_model=IFLoginResponse,
     summary="Initiate Infinite Flight Admin PKCE OAuth Login",
-    description="Generate PKCE state and verifier, persist pending state, and return or redirect to Infinite Flight Connect.",
+    description="Generate PKCE state and verifier, stage pending state non-destructively, and return or redirect to Infinite Flight Connect.",
 )
 async def if_oauth_login(
     request: Request,
     _caller: Annotated[CallerContext, Depends(require_admin)],
     settings: Annotated[Settings, Depends(get_settings)],
-    token_model: Annotated[IFLiveTokensModel, Depends(get_token_model)],
+    pending_store: Annotated[PendingPKCEStore, Depends(get_pending_pkce_store)],
     pilot_id: Annotated[int, Query(..., gt=0, description="Admin pilot ID to authorize")],
     redirect_uri: Annotated[str | None, Query(description="Optional OAuth callback URL override")] = None,
     redirect: Annotated[bool, Query(description="Redirect directly to Infinite Flight Connect")] = False,
@@ -264,7 +334,7 @@ async def if_oauth_login(
 
     state = secrets.token_urlsafe(32)
     verifier, challenge = _generate_pkce_pair()
-    await token_model.set_pending(pilot_id=pilot_id, state=state, verifier=verifier)
+    pending_store.create(pilot_id=pilot_id, state=state, verifier=verifier)
 
     authorization_url = _build_authorize_url(
         auth_base_url=settings.if_auth_base_url,
@@ -301,6 +371,7 @@ async def if_oauth_callback(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     token_model: Annotated[IFLiveTokensModel, Depends(get_token_model)],
+    pending_store: Annotated[PendingPKCEStore, Depends(get_pending_pkce_store)],
     code: Annotated[str | None, Query(description="OAuth authorization code")] = None,
     state: Annotated[str | None, Query(description="OAuth CSRF/PKCE state")] = None,
     error: Annotated[str | None, Query(description="OAuth error code")] = None,
@@ -323,21 +394,14 @@ async def if_oauth_callback(
 
     client_id = _require_if_client_id(settings)
 
-    pending_row = await token_model.get_pending_by_state(state)
-    if pending_row is None:
+    pending_flow = pending_store.consume(state)
+    if pending_flow is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or unknown OAuth state",
         )
 
-    record = OAuthTokenRecord.model_validate(pending_row)
-    if not record.is_pending or not record.pending_verifier:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid pending OAuth state record",
-        )
-
-    age_seconds = (datetime.now(UTC) - record.expires_at).total_seconds()
+    age_seconds = (datetime.now(UTC) - pending_flow.created_at).total_seconds()
     if age_seconds > PKCE_STATE_TTL_SECONDS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -350,7 +414,7 @@ async def if_oauth_callback(
         client_id=client_id,
         code=code,
         redirect_uri=resolved_redirect,
-        code_verifier=record.pending_verifier,
+        code_verifier=pending_flow.verifier,
     )
 
     access_token = str(payload["access_token"])
@@ -358,10 +422,15 @@ async def if_oauth_callback(
     expires_at = datetime.now(UTC) + timedelta(seconds=float(payload["expires_in"]))
     scope = str(payload.get("scope") or DEFAULT_OAUTH_SCOPES)
     raw_sub = payload.get("sub")
-    if_user_id = str(raw_sub) if isinstance(raw_sub, str) and raw_sub else record.if_user_id
+    if isinstance(raw_sub, str) and raw_sub:
+        if_user_id: str | None = raw_sub
+    else:
+        existing_row = await token_model.get_by_pilot_id(pending_flow.pilot_id)
+        raw_existing_id = existing_row.get("if_user_id") if existing_row else None
+        if_user_id = str(raw_existing_id) if isinstance(raw_existing_id, str) and raw_existing_id else None
 
     await token_model.save_token(
-        pilot_id=record.pilot_id,
+        pilot_id=pending_flow.pilot_id,
         access_token=access_token,
         refresh_token=refresh_token,
         expires_at=expires_at,
@@ -371,7 +440,7 @@ async def if_oauth_callback(
 
     return IFCallbackResponse(
         data=IFCallbackData(
-            pilot_id=record.pilot_id,
+            pilot_id=pending_flow.pilot_id,
             if_user_id=if_user_id,
             scope=scope,
             expires_at=expires_at,

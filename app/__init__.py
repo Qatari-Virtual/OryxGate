@@ -27,6 +27,6 @@ try:
     import fastapi
 
     if not hasattr(fastapi.FastAPI, "max_body_size"):
-        fastapi.FastAPI.max_body_size = None
+        fastapi.FastAPI.max_body_size = None  # type: ignore[attr-defined]
 except Exception:
     pass
