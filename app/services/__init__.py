@@ -1,5 +1,6 @@
 """Core domain services for OryxGate."""
 
+from app.services.callsign_normalizer import clean_callsign_tokens
 from app.services.corridor_scorer import (
     bearing_difference_deg,
     haversine_nm,
@@ -13,6 +14,7 @@ __all__ = [
     "TokenLease",
     "TokenManager",
     "bearing_difference_deg",
+    "clean_callsign_tokens",
     "haversine_nm",
     "initial_bearing_deg",
     "is_null_island",
