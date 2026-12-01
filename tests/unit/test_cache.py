@@ -246,3 +246,63 @@ async def test_invalid_ttl_raises_value_error() -> None:
 
     with pytest.raises(ValueError, match="ttl"):
         await cache.get_or_fetch("k", ok, ttl=-5.0)
+
+
+async def test_concurrent_misses_coalesce_stale_fallback_and_log_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Concurrent callers on a failed refresh invoke fetcher once and share stale fallback."""
+    clock = FakeClock()
+    cache = AsyncTTLCache(default_ttl=10.0, clock=clock)
+    cache.set("positions", [{"id": "ac1"}])
+    clock.advance(15.0)
+
+    call_count = 0
+
+    async def failing_fetcher() -> list[dict[str, str]]:
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.02)
+        raise RuntimeError("Upstream 504 Gateway Timeout")
+
+    with caplog.at_level("WARNING", logger="oryxgate.core.cache"):
+        results = await asyncio.gather(
+            *(cache.get_or_fetch("positions", failing_fetcher, allow_stale_on_error=True) for _ in range(15))
+        )
+
+    assert call_count == 1
+    assert all(r.status == "stale" for r in results)
+    assert all(r.value == [{"id": "ac1"}] for r in results)
+    assert "positions" in caplog.text
+    assert "Upstream 504" in caplog.text
+
+
+async def test_concurrent_misses_coalesce_exception_when_no_stale() -> None:
+    """Concurrent callers on a cold-key error invoke fetcher once and all receive the error."""
+    cache = AsyncTTLCache(default_ttl=10.0)
+    call_count = 0
+
+    async def failing_fetcher() -> str:
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.02)
+        raise RuntimeError("Upstream down")
+
+    outcomes = await asyncio.gather(
+        *(
+            cache.get_or_fetch("cold_key", failing_fetcher, allow_stale_on_error=True)
+            for _ in range(10)
+        ),
+        return_exceptions=True,
+    )
+
+    assert call_count == 1
+    assert all(isinstance(o, RuntimeError) and "Upstream down" in str(o) for o in outcomes)
+
+    # Subsequent call after the failed single-flight retries normally
+    async def recovered_fetcher() -> str:
+        return "recovered"
+
+    res = await cache.get_or_fetch("cold_key", recovered_fetcher)
+    assert res.value == "recovered"
+    assert res.status == "miss"

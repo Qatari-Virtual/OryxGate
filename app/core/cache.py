@@ -1,11 +1,14 @@
-"""Async In-Memory TTL Cache with per-key stampede protection (TASK-3.1)."""
+"""Async In-Memory TTL Cache with per-key single-flight stampede protection (TASK-3.1)."""
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, TypeVar
+
+logger = logging.getLogger("oryxgate.core.cache")
 
 T = TypeVar("T")
 
@@ -45,7 +48,7 @@ class CacheStats:
 
 
 class AsyncTTLCache:
-    """Async in-memory TTL cache with per-key locking to prevent thundering herds."""
+    """Async in-memory TTL cache with per-key single-flight coalescing."""
 
     def __init__(
         self,
@@ -57,7 +60,7 @@ class AsyncTTLCache:
         self._default_ttl = default_ttl
         self._clock = clock
         self._entries: dict[str, CacheEntry[Any]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._inflight: dict[str, asyncio.Future[CacheLookupResult[Any]]] = {}
         self._stats_lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -126,7 +129,7 @@ class AsyncTTLCache:
         force_refresh: bool = False,
         allow_stale_on_error: bool = True,
     ) -> CacheLookupResult[T]:
-        """Return unexpired cached value or fetch once under a per-key asyncio.Lock."""
+        """Return unexpired cached value or coalesce concurrent misses onto one fetch."""
         resolved_ttl = self._resolve_ttl(ttl)
 
         if not force_refresh:
@@ -141,35 +144,66 @@ class AsyncTTLCache:
                     ttl_remaining=max(0.0, entry.expires_at - now),
                 )
 
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            if not force_refresh:
-                now = self._clock()
-                entry = self._get_fresh_entry(key, now)
-                if entry is not None:
-                    self._record_hit()
-                    return CacheLookupResult(
-                        value=entry.value,
-                        status="hit",
-                        age_seconds=max(0.0, now - entry.created_at),
-                        ttl_remaining=max(0.0, entry.expires_at - now),
+        inflight = self._inflight.get(key)
+        if inflight is not None:
+            leader_result = await asyncio.shield(inflight)
+            if leader_result.status == "stale":
+                if not allow_stale_on_error:
+                    raise RuntimeError(
+                        f"Upstream fetch failed for key {key!r} and stale fallback is disabled"
                     )
+                self._record_stale_hit()
+                return leader_result
 
-            self._record_miss()
-            stale_entry = self._entries.get(key)
+            now = self._clock()
+            self._record_hit()
+            fresh_entry = self._entries.get(key)
+            if fresh_entry is not None:
+                return CacheLookupResult(
+                    value=fresh_entry.value,
+                    status="hit",
+                    age_seconds=max(0.0, now - fresh_entry.created_at),
+                    ttl_remaining=max(0.0, fresh_entry.expires_at - now),
+                )
+            return CacheLookupResult(
+                value=leader_result.value,
+                status="hit",
+                age_seconds=leader_result.age_seconds,
+                ttl_remaining=leader_result.ttl_remaining,
+            )
 
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[CacheLookupResult[T]] = loop.create_future()
+        self._inflight[key] = future
+        self._record_miss()
+        stale_entry = self._entries.get(key)
+
+        try:
             try:
                 value = await fetcher()
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Cache fetcher failed for key=%r: %s",
+                    key,
+                    exc,
+                    exc_info=True,
+                )
                 if allow_stale_on_error and stale_entry is not None:
                     now = self._clock()
                     self._record_stale_hit()
-                    return CacheLookupResult(
+                    stale_result = CacheLookupResult(
                         value=stale_entry.value,
                         status="stale",
                         age_seconds=max(0.0, now - stale_entry.created_at),
                         ttl_remaining=0.0,
                     )
+                    if not future.done():
+                        future.set_result(stale_result)
+                    return stale_result
+
+                if not future.done():
+                    future.set_exception(exc)
+                    future.exception()
                 raise
 
             now = self._clock()
@@ -179,30 +213,27 @@ class AsyncTTLCache:
                 expires_at=now + resolved_ttl,
                 ttl=resolved_ttl,
             )
-            return CacheLookupResult(
+            result = CacheLookupResult(
                 value=value,
                 status="miss",
                 age_seconds=0.0,
                 ttl_remaining=resolved_ttl,
             )
-
-    def _cleanup_lock_if_idle(self, key: str) -> None:
-        lock = self._locks.get(key)
-        if lock is not None and not lock.locked():
-            self._locks.pop(key, None)
+            if not future.done():
+                future.set_result(result)
+            return result
+        finally:
+            self._inflight.pop(key, None)
 
     def invalidate(self, key: str) -> bool:
         """Remove a single key from the cache. Returns True if it existed."""
-        existed = self._entries.pop(key, None) is not None
-        self._cleanup_lock_if_idle(key)
-        return existed
+        return self._entries.pop(key, None) is not None
 
     def invalidate_prefix(self, prefix: str) -> int:
         """Remove all keys starting with prefix. Returns number of keys removed."""
         matching_keys = [k for k in self._entries if k.startswith(prefix)]
         for key in matching_keys:
             self._entries.pop(key, None)
-            self._cleanup_lock_if_idle(key)
         return len(matching_keys)
 
     def prune_expired(self) -> int:
@@ -213,15 +244,12 @@ class AsyncTTLCache:
         ]
         for key in expired_keys:
             self._entries.pop(key, None)
-            self._cleanup_lock_if_idle(key)
         return len(expired_keys)
 
     def clear(self) -> int:
         """Clear all cached entries. Returns number of entries removed."""
         count = len(self._entries)
         self._entries.clear()
-        for key in list(self._locks):
-            self._cleanup_lock_if_idle(key)
         return count
 
     def stats(self) -> CacheStats:
