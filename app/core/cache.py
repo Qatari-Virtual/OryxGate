@@ -223,6 +223,8 @@ class AsyncTTLCache:
                 future.set_result(result)
             return result
         finally:
+            if not future.done():
+                future.cancel()
             self._inflight.pop(key, None)
 
     def invalidate(self, key: str) -> bool:

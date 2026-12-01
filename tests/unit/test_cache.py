@@ -306,3 +306,42 @@ async def test_concurrent_misses_coalesce_exception_when_no_stale() -> None:
     res = await cache.get_or_fetch("cold_key", recovered_fetcher)
     assert res.value == "recovered"
     assert res.status == "miss"
+
+
+async def test_leader_cancellation_wakes_coalesced_waiters() -> None:
+    """Cancelling the leader task mid-fetch wakes queued waiters instead of hanging."""
+    cache = AsyncTTLCache(default_ttl=10.0)
+    started = asyncio.Event()
+    never_finishes = asyncio.Event()
+
+    async def slow_fetcher() -> str:
+        started.set()
+        await never_finishes.wait()
+        return "unreachable"
+
+    leader = asyncio.create_task(cache.get_or_fetch("cancel_key", slow_fetcher))
+    await started.wait()
+
+    waiters = [
+        asyncio.create_task(cache.get_or_fetch("cancel_key", slow_fetcher))
+        for _ in range(5)
+    ]
+    await asyncio.sleep(0)  # Let waiters attach to the in-flight future
+
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(*waiters, return_exceptions=True),
+        timeout=0.5,
+    )
+    assert all(isinstance(o, asyncio.CancelledError) for o in outcomes)
+
+    # Subsequent call starts a fresh single-flight cleanly
+    async def fresh_fetcher() -> str:
+        return "fresh"
+
+    res = await cache.get_or_fetch("cancel_key", fresh_fetcher)
+    assert res.value == "fresh"
+    assert res.status == "miss"
