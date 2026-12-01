@@ -129,6 +129,13 @@ Submits a pilot report for verification and hour logging.
 #### `GET /aircraft`
 Returns the active aircraft catalog for the virtual airline, mapping human-readable names and ICAO types to numeric database IDs.
 
+#### `CrewCenterAPIManager` Specification (`app/upstream/crew_center.py`)
+- **Constructor:** `CrewCenterAPIManager(base_url: str, api_key: str | SecretStr, *, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
+- **Methods:**
+  - `submit_pirep(*, pilot_id: int, flight_num: str, departure: str, arrival: str, flight_time: str, date: str, aircraft_id: int, fuel_used: float, multiplier: str | None = None) -> dict[str, Any]`: Sends form-encoded `POST /pireps?apikey=<CC_API_KEY>` and returns `{"status": int, "pirep_id": int | None, "message": str}`.
+  - `fetch_all_aircraft() -> dict[str, int]`: Sends `GET /aircraft?apikey=<CC_API_KEY>` and normalizes ICAO codes and aircraft names to numeric database IDs.
+- **Error Handling (`CrewCenterAPIError`):** Defined in `app/core/exceptions.py` (and re-exported by `app/upstream/crew_center.py`). Raised on HTTP timeouts (`504`), network errors (`502`), non-2xx HTTP statuses, invalid JSON, or PHP error envelopes (`success: false`, non-zero `status`, or non-empty `error`), without ever exposing `CC_API_KEY` in logs or exception messages.
+
 ---
 
 ## 4. MySQL Database (`aiomysql`)
