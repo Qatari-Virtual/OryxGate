@@ -31,6 +31,27 @@ class IFLiveAuthError(Exception):
         self.pilot_id = pilot_id
 
 
+class IFLiveAPIError(Exception):
+    """Raised when Infinite Flight Live API v3 returns an upstream error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class IFLiveRateLimitError(IFLiveAPIError):
+    """Raised when Infinite Flight Live API v3 rate limits persist after retries."""
+
+
 class CrewCenterAPIError(Exception):
     """Raised when the Crew Center PHP API returns an error or is unreachable."""
 
