@@ -101,7 +101,7 @@ Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance
 - **Breadcrumb Batch Throttling:** When multiple aircraft are detected as stopped at the same time, queries to `v2 /flight/{id}/route` are bounded by an `asyncio.Semaphore(2)` to prevent sudden bursts and 429 throttling.
 
 ### D. Upstream Client Abstractions & Centralized OAuth Management
-- **`IFLiveClient` (v3):** High-level client handling Bearer auth, automatic 429 rate limit backoff (reading `retry-after` / regex seconds), pagination, and domain dataclasses.
+- **`IFLiveClient` (PublicApi v3):** Unified high-level client for both Live Organization endpoints and Public Data endpoints (sessions, flights, flight route breadcrumbs, flight plans, user flights — superseding the deprecated Live API v2). Handles Bearer auth via `TokenManager`, `errorCode` envelope validation, fast `orjson` deserialization, and automatic 429 rate-limit backoff (reading `Retry-After` / regex seconds).
 - **Multi-Admin OAuth Token Pool & Key Rotation (`live_if_oauth_tokens`):**
   Infinite Flight v3 enforces per-user rate limits (5 req/min standard, **20 req/min per Pro user**). Rather than relying on a single hardcoded `pilot_id = 1` account, OryxGate allows multiple Organization Admins (all Pro users) to sign in and rotates requests across their valid tokens, scaling effective throughput to `signed_in_valid_admins × 20 req/min`.
   - Each signed-in admin token carries organization scopes (`openid profile offline_access live:organizations.read live:aircraft.read live:schedules.read live:schedules.write`).

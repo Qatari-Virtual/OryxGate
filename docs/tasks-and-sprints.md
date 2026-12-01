@@ -169,19 +169,16 @@ flowchart TD
   - Expired items trigger fetcher under lock; concurrent callers await the same refreshed result.
   - Thread-safe stats tracking (hits, misses, hit ratio).
 
-#### `TASK-3.2`: Infinite Flight v3 Client with Rate-Limit Backoff (`app/upstream/if_v3_client.py`)
-- **Description:** Implement `IFLiveClient` for IF v3. Wire with `TokenManager`. Implement 429 backoff parsing `(\d+)\s*second` with exponential backoff and max 3 retries.
+#### `TASK-3.2`: Infinite Flight PublicApi v3 Client with Rate-Limit Backoff (`app/upstream/if_v3_client.py`)
+- **Description:** Implement unified `IFLiveClient` for IF PublicApi v3 (both Live Organization and Public Data endpoints, superseding deprecated v2). Wire with `TokenManager`, use `orjson.loads()` for high-throughput deserialization, validate `errorCode == 0`, and implement 429 backoff parsing `(\d+)\s*second` with exponential backoff and max 3 retries.
 - **Dependencies:** `TASK-2.3`.
 - **Acceptance Criteria (AC):**
-  - Supports `list_organization_aircraft`, `get_aircraft_position`, `list_organization_schedules`.
+  - Supports `list_organization_aircraft`, `get_aircraft_position`, `list_organization_schedules`, `get_sessions`, `get_flights`, `get_flight_route`, `get_flight_plan`, and `get_user_flights`.
+  - 1,500+ flight JSON payload deserializes in $< 5\text{ms}$ via `orjson`.
   - 429 response pauses execution for parsed wait time and successfully retries.
 
-#### `TASK-3.3`: High-Throughput Infinite Flight v2 Client (`app/upstream/if_v2_client.py`)
-- **Description:** Implement `InfiniteFlightAPIManager` for public v2 endpoints (`/sessions`, `/flights/{sessionId}`, `/flight/{flightId}/route`). Use `orjson.loads()` for payload deserialization.
-- **Dependencies:** `TASK-1.2`.
-- **Acceptance Criteria (AC):**
-  - 1,500+ flight JSON payload deserializes in $< 5\text{ms}$.
-  - Automatic `aiohttp.ClientSession` recreation on connector errors.
+#### `TASK-3.3`: ~~High-Throughput Infinite Flight v2 Client~~ *(Consolidated into `TASK-3.2`)*
+- **Status:** Superseded by `TASK-3.2` following Infinite Flight's deprecation of Live API v2 (Guide 25.1.0); all public data endpoints (`/sessions`, `/sessions/{sessionId}/flights`, `/sessions/{sessionId}/flights/{flightId}/route`, etc.) are now served via PublicApi v3 in `IFLiveClient`.
 
 #### `TASK-3.4`: Crew Center PHP API Client (`app/upstream/crew_center.py`)
 - **Description:** Implement `CrewCenterAPIManager` with `submit_pirep` and `fetch_all_aircraft`.
