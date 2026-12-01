@@ -36,12 +36,12 @@ flowchart LR
 - [x] Implement `app/upstream/database.py` (`DatabaseManager` async MySQL pool with automatic reconnection).
 - [x] Implement `app/models/oauth.py` (`IFLiveTokensModel` with multi-admin validity tracking) and `app/services/token_manager.py` (rotation, auto-refresh, failover).
 - [x] Author database and `TokenManager` unit/integration tests (`tests/integration/test_database.py`, `tests/integration/test_token_manager.py`).
-- [ ] Implement `app/api/v1/auth.py` (admin PKCE login/callback and `GET /api/v1/auth/if/status`, `TASK-2.5`).
-- [ ] Write integration test fixtures mocking IF v2, IF v3, and Crew Center responses using `respx` / `aioresponses`.
-- [ ] Test 429 rate-limit backoff handling and retry behavior.
-- [ ] Implement `app/core/cache.py` (generic async in-memory TTL cache with locking to prevent thundering herd).
-- [ ] Implement `app/upstream/if_v3_client.py` (unified PublicApi v3 client wired to `TokenManager` for Live Organizations & Public Data with `orjson` parsing; supersedes deprecated v2 client).
-- [ ] Implement `app/upstream/crew_center.py` (Crew Center PHP API client).
+- [x] Implement `app/api/v1/auth.py` (admin PKCE login/callback and `GET /api/v1/auth/if/status`, `TASK-2.5`).
+- [x] Write integration test fixtures mocking IF v3 and Crew Center responses using `respx`.
+- [x] Test 429 rate-limit backoff handling and retry behavior.
+- [x] Implement `app/core/cache.py` (generic async in-memory TTL cache with single-flight coalescing to prevent thundering herd).
+- [x] Implement `app/upstream/if_v3_client.py` (unified PublicApi v3 client wired to `TokenManager` for Live Organizations & Public Data with `orjson` parsing; supersedes deprecated v2 client).
+- [x] Implement `app/upstream/crew_center.py` (Crew Center PHP API client).
 
 ---
 

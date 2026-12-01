@@ -188,8 +188,8 @@ flowchart TD
   - Maps ICAO/names to numeric aircraft IDs.
 
 #### `TASK-3.5`: Upstream Clients Integration Tests (`tests/integration/test_upstream_clients.py`)
-- **Description:** Comprehensive mock tests for all upstream clients asserting payload mapping, error mapping, and retry loops.
-- **Dependencies:** `TASK-3.2`, `TASK-3.3`, `TASK-3.4`.
+- **Description:** Comprehensive mock tests for all Sprint 3 upstream clients (`IFLiveClient`, `CrewCenterAPIManager`, `TokenManager`, `AsyncTTLCache`) asserting payload mapping, error mapping, stale-cache fallback, and retry loops.
+- **Dependencies:** `TASK-3.1`, `TASK-3.2`, `TASK-3.4`.
 - **Acceptance Criteria (AC):**
   - All upstream client mock tests pass with 100% assertions green.
 
