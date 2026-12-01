@@ -97,6 +97,10 @@ Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance
 | **Organization Members** | Recommended 15m | **900 seconds** (15m)| Roster members for pilot matching |
 
 - **Locking & Thundering Herd Prevention:** If expired, an `asyncio.Lock` ensures that only **one single upstream refetch** occurs, while other incoming requests await the fresh snapshot.
+- **`AsyncTTLCache` Interface (`app/core/cache.py`):**
+  - Uses monotonic clock (`time.monotonic`) for key-level TTL expiration.
+  - `get_or_fetch(key, fetcher, *, ttl=None, force_refresh=False, allow_stale_on_error=True)` returns a `CacheLookupResult` (`value`, `status: "hit" | "miss" | "stale"`, `age_seconds`, `ttl_remaining`), using per-key single-flight coalescing so concurrent misses invoke `fetcher` once (sharing both refreshed results and failure/stale-fallback outcomes across waiters).
+  - Supports `get`, `set`, `invalidate`, `invalidate_prefix`, `clear`, `prune_expired`, and thread-safe `stats()` (`hits`, `misses`, `stale_hits`, `hit_ratio`, `active_keys`, `total_keys`).
 - **`force_refresh` Guardrails:** Forced cache bypass via `force_refresh=true` is only honored for tokens with `admin` scope and is protected by a global **15-second debounce** window. Non-admin calls or requests within the debounce window receive the cached snapshot.
 - **Breadcrumb Batch Throttling:** When multiple aircraft are detected as stopped at the same time, queries to `v2 /flight/{id}/route` are bounded by an `asyncio.Semaphore(2)` to prevent sudden bursts and 429 throttling.
 
