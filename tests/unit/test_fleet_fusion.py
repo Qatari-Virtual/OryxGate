@@ -521,3 +521,43 @@ class TestPass2Association:
 
         assert matched == {}
         assert claimed == set()
+
+    def test_schedule_callsign_token_bonus_offsets_livery_mismatch(self) -> None:
+        """Schedule callsign token (+200) offsets a livery mismatch (-150) for net +50."""
+        service = LiveFleetService()
+        aircraft = [
+            {
+                "id": "ac-1",
+                "registration": "A7-APA",
+                "liveryId": "liv-a359",
+            }
+        ]
+        schedules = {
+            "ac-1": [
+                {
+                    "id": "sched-1",
+                    "callsign": "QR 843 HISTORIC",
+                }
+            ]
+        }
+        flights = [
+            {
+                "flightId": "flt-token",
+                "callsign": "QTR843",
+                "userId": "pilot-1",
+                "liveryId": "liv-b777",
+                "isOnGround": False,
+                "speed": 450.0,
+            }
+        ]
+
+        matched, claimed = service.run_pass_2(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+            schedules_by_aircraft=schedules,
+            known_org_member_ids={"pilot-1"},
+        )
+
+        assert list(matched.keys()) == ["ac-1"]
+        assert matched["ac-1"]["flightId"] == "flt-token"
+        assert claimed == {"flt-token"}
