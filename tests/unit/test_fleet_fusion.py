@@ -812,3 +812,317 @@ class TestStoppedAtTODDetection:
         assert snapshot.stopped_aircraft_count == 1
         assert snapshot.parked_aircraft_count == 1
         assert snapshot.generated_at == now
+
+
+class TestSprint4SuiteAndBenchmark:
+    """Comprehensive synthetic fleet scenarios and 50-aircraft performance benchmark (TASK-4.7)."""
+
+    async def test_comprehensive_synthetic_fleet_with_non_standard_callsigns_and_null_island(
+        self,
+    ) -> None:
+        now = datetime(2026, 11, 4, 16, 0, 0, tzinfo=UTC)
+        aircraft = [
+            {
+                "id": "ac-p1-reg",
+                "registration": "A7-APA",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "pilotId": "pilot-1",
+            },
+            {
+                "id": "ac-p1-sched",
+                "registration": "A7-APB",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "pilotId": "pilot-2",
+            },
+            {
+                "id": "ac-p2-personal",
+                "registration": "A7-APC",
+                "liveryId": "liv-a359",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "pilotId": "pilot-3",
+            },
+            {
+                "id": "ac-stopped-tod",
+                "registration": "A7-APD",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": "flt-old-tod",
+                "sessionId": "sess-expert",
+                "pilotId": "pilot-4",
+            },
+            {
+                "id": "ac-stopped-err",
+                "registration": "A7-APE",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": "flt-old-err",
+                "sessionId": "sess-expert",
+                "latitude": 30.0,
+                "longitude": 40.0,
+                "altitude": 35000.0,
+                "updatedAt": "2026-11-04T15:30:00Z",
+            },
+            {
+                "id": "ac-parked-null",
+                "registration": "A7-APF",
+                "state": "ON_GROUND",
+                "isOnGround": True,
+                "latitude": 0.0,
+                "longitude": 0.0,
+            },
+        ]
+        schedules = {
+            "ac-p1-sched": [{"id": "s1", "callsign": "QR 843 HISTORIC", "pilotId": "pilot-2"}],
+            "ac-p2-personal": [
+                {
+                    "id": "s2",
+                    "callsign": "QTR101",
+                    "state": "IN_FLIGHT",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "EGLL",
+                }
+            ],
+        }
+        airport_coords = {"OTHH": (25.2731, 51.6081), "EGLL": (51.4700, -0.4543)}
+        flights = [
+            {
+                "flightId": "flt-1",
+                "callsign": "A7 APA",
+                "userId": "pilot-1",
+                "latitude": 25.3,
+                "longitude": 51.6,
+                "altitude": 38000,
+                "speed": 470.0,
+            },
+            {
+                "flightId": "flt-2",
+                "callsign": "QTR843",
+                "userId": "pilot-2",
+                "latitude": 30.0,
+                "longitude": 45.0,
+                "altitude": 39000,
+                "speed": 480.0,
+            },
+            {
+                "flightId": "flt-3",
+                "callsign": "MYCALL99",
+                "userId": "pilot-3",
+                "liveryId": "liv-a359",
+                "isOnGround": False,
+                "latitude": 41.0,
+                "longitude": 29.0,
+                "altitude": 38000,
+                "speed": 470.0,
+                "heading": 305.0,
+            },
+            # Public player spoofing parked aircraft registration must be ignored
+            {
+                "flightId": "flt-spoof",
+                "callsign": "A7-APF",
+                "userId": "public-spoof",
+                "latitude": 25.0,
+                "longitude": 51.0,
+            },
+        ]
+
+        async def mock_get_route(_session_id: str, flight_id: str) -> list[dict[str, Any]]:
+            if flight_id == "flt-old-err":
+                raise RuntimeError("Upstream 429")
+            return [
+                {
+                    "latitude": 51.15,
+                    "longitude": -0.18,
+                    "altitude": 12000,
+                    "date": "2026-11-04T15:00:00Z",
+                },
+                {"latitude": 0.0, "longitude": 0.0, "date": "2026-11-04T15:01:00Z"},
+            ]
+
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+            schedules_by_aircraft=schedules,
+            known_org_member_ids={"pilot-1", "pilot-2", "pilot-3", "pilot-4"},
+            airport_coords=airport_coords,
+            get_flight_route=mock_get_route,
+            now=now,
+        )
+
+        by_id = {ac.aircraft_id: ac for ac in snapshot.aircraft}
+        assert snapshot.total_aircraft == 6
+        assert snapshot.active_flights_count == 3
+        assert snapshot.stopped_aircraft_count == 2
+        assert snapshot.parked_aircraft_count == 1
+
+        assert by_id["ac-p1-reg"].state == AircraftState.IN_FLIGHT
+        assert by_id["ac-p1-sched"].state == AircraftState.IN_FLIGHT
+        assert by_id["ac-p2-personal"].state == AircraftState.IN_FLIGHT
+        assert by_id["ac-stopped-tod"].stopped_at_tod is True
+        assert by_id["ac-stopped-err"].stopped_at_tod is False
+        assert by_id["ac-stopped-err"].telemetry is not None
+        assert by_id["ac-stopped-err"].telemetry.latitude == 30.0
+        assert by_id["ac-parked-null"].state == AircraftState.ON_GROUND
+        assert by_id["ac-parked-null"].telemetry is None
+
+    async def test_full_fusion_pass_50_aircraft_under_20ms_benchmark(self) -> None:
+        import statistics
+        import time
+
+        now = datetime(2026, 11, 4, 16, 0, 0, tzinfo=UTC)
+        aircraft: list[dict[str, Any]] = []
+        schedules: dict[str, list[dict[str, Any]]] = {}
+        flights: list[dict[str, Any]] = []
+        org_members: set[str] = set()
+
+        for i in range(50):
+            ac_id = f"ac-{i:02d}"
+            pilot_id = f"pilot-{i:02d}"
+            org_members.add(pilot_id)
+            if i < 15:
+                # Pass 1 active flights
+                aircraft.append(
+                    {
+                        "id": ac_id,
+                        "registration": f"A7-A{i:02d}",
+                        "state": "IN_FLIGHT",
+                        "isOnGround": False,
+                        "pilotId": pilot_id,
+                    }
+                )
+                flights.append(
+                    {
+                        "flightId": f"flt-p1-{i}",
+                        "callsign": f"A7-A{i:02d}",
+                        "userId": pilot_id,
+                        "latitude": 25.0 + i * 0.1,
+                        "longitude": 51.0 + i * 0.1,
+                        "altitude": 38000.0,
+                        "speed": 470.0,
+                        "heading": 300.0,
+                    }
+                )
+            elif i < 25:
+                # Pass 2 personal callsign flights
+                aircraft.append(
+                    {
+                        "id": ac_id,
+                        "registration": f"A7-B{i:02d}",
+                        "liveryId": "liv-a359",
+                        "state": "IN_FLIGHT",
+                        "isOnGround": False,
+                        "pilotId": pilot_id,
+                    }
+                )
+                schedules[ac_id] = [
+                    {
+                        "id": f"sched-{i}",
+                        "callsign": f"QTR{100 + i}",
+                        "state": "IN_FLIGHT",
+                        "originIcao": "OTHH",
+                        "destinationIcao": "EGLL",
+                    }
+                ]
+                flights.append(
+                    {
+                        "flightId": f"flt-p2-{i}",
+                        "callsign": f"PERS{i}",
+                        "userId": pilot_id,
+                        "liveryId": "liv-a359",
+                        "isOnGround": False,
+                        "latitude": 41.0,
+                        "longitude": 29.0,
+                        "altitude": 38000.0,
+                        "speed": 465.0,
+                        "heading": 305.0,
+                    }
+                )
+            elif i < 30:
+                # Stopped at TOD
+                aircraft.append(
+                    {
+                        "id": ac_id,
+                        "registration": f"A7-C{i:02d}",
+                        "state": "IN_FLIGHT",
+                        "isOnGround": False,
+                        "flightId": f"flt-tod-{i}",
+                        "sessionId": "sess-expert",
+                        "pilotId": pilot_id,
+                    }
+                )
+            else:
+                # Parked on ground
+                aircraft.append(
+                    {
+                        "id": ac_id,
+                        "registration": f"A7-D{i:02d}",
+                        "state": "ON_GROUND",
+                        "isOnGround": True,
+                        "latitude": 25.27,
+                        "longitude": 51.60,
+                    }
+                )
+
+        # Add background public multiplayer traffic
+        for j in range(200):
+            flights.append(
+                {
+                    "flightId": f"flt-pub-{j}",
+                    "callsign": f"UAL{1000 + j}",
+                    "userId": f"pub-{j}",
+                    "latitude": 40.0,
+                    "longitude": -74.0,
+                    "altitude": 35000.0,
+                    "speed": 450.0,
+                }
+            )
+
+        async def mock_get_route(_session_id: str, _flight_id: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "latitude": 51.15,
+                    "longitude": -0.18,
+                    "altitude": 12000.0,
+                    "date": "2026-11-04T15:00:00Z",
+                }
+            ]
+
+        airport_coords = {"OTHH": (25.2731, 51.6081), "EGLL": (51.4700, -0.4543)}
+        service = LiveFleetService()
+
+        # Untimed warmup pass to avoid cold-start / GC / event-loop overhead
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+            schedules_by_aircraft=schedules,
+            known_org_member_ids=org_members,
+            airport_coords=airport_coords,
+            get_flight_route=mock_get_route,
+            now=now,
+        )
+
+        samples_ms: list[float] = []
+        for _ in range(5):
+            start = time.perf_counter()
+            snapshot = await service.fuse_fleet(
+                aircraft_list=aircraft,
+                candidate_flights=flights,
+                schedules_by_aircraft=schedules,
+                known_org_member_ids=org_members,
+                airport_coords=airport_coords,
+                get_flight_route=mock_get_route,
+                now=now,
+            )
+            samples_ms.append((time.perf_counter() - start) * 1000.0)
+
+        median_ms = statistics.median(samples_ms)
+        assert snapshot.total_aircraft == 50
+        assert snapshot.active_flights_count == 25
+        assert snapshot.stopped_aircraft_count == 5
+        assert snapshot.parked_aircraft_count == 20
+        assert median_ms < 20.0, (
+            f"Median fusion pass took {median_ms:.2f}ms (samples={samples_ms}, expected < 20ms)"
+        )
