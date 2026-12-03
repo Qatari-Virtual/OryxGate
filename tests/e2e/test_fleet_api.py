@@ -1,0 +1,237 @@
+"""End-to-end tests for Sprint 5 Fleet REST endpoints (TASK-5.1)."""
+
+import time
+from datetime import UTC, datetime
+
+from fastapi import FastAPI
+from httpx import AsyncClient
+
+from app.api.v1.fleet import get_fleet_clock, get_fleet_fetcher
+from app.models.fleet import (
+    AircraftState,
+    AircraftTelemetry,
+    LiveAircraftState,
+    LiveFleetSnapshot,
+    MultiplayerMetadata,
+    PilotMetadata,
+    ScheduleMetadata,
+)
+
+
+def _sample_snapshot() -> LiveFleetSnapshot:
+    now = datetime(2026, 11, 4, 15, 30, 0, tzinfo=UTC)
+    return LiveFleetSnapshot.from_aircraft(
+        [
+            LiveAircraftState(
+                aircraft_id="c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+                registration="A7-APA",
+                livery_content_id="9df4a329-873b-419b-a3ea-ecfa7cf130a0",
+                state=AircraftState.IN_FLIGHT,
+                is_on_ground=False,
+                is_stopped=False,
+                is_actively_flying=True,
+                telemetry=AircraftTelemetry(
+                    latitude=25.2609,
+                    longitude=51.5651,
+                    altitude=38000,
+                    ground_speed=472.5,
+                    heading=135.0,
+                    vertical_speed=0.0,
+                ),
+                multiplayer=MultiplayerMetadata(
+                    is_in_multiplayer=True,
+                    flight_id="890d7973-c603-455b-bf92-49eeceb1e227",
+                    session_name="Expert Server",
+                    callsign="QTR101",
+                ),
+                pilot=PilotMetadata(
+                    user_id="2d65f573-0ceb-4139-bf8c-4ae039367468",
+                    username="Ayush",
+                ),
+                active_schedule=ScheduleMetadata(
+                    id="7df12345-0000-0000-0000-000000000001",
+                    callsign="QTR101",
+                    origin_icao="OTHH",
+                    destination_icao="EGLL",
+                ),
+            ),
+            LiveAircraftState(
+                aircraft_id="b8f047e1-8408-4122-83b3-8cbfa094dbe1",
+                registration="A7-APC",
+                state=AircraftState.STOPPED,
+                is_on_ground=False,
+                is_stopped=True,
+                is_actively_flying=False,
+                stopped_at_tod=True,
+                stopped_since=datetime(2026, 11, 4, 14, 15, 0, tzinfo=UTC),
+                stopped_duration_seconds=4500.0,
+                stopped_display_time="1.2h ago",
+                telemetry=AircraftTelemetry(
+                    latitude=51.1537,
+                    longitude=-0.1821,
+                    altitude=12000,
+                    ground_speed=0.0,
+                    heading=260.0,
+                ),
+                pilot=PilotMetadata(user_id="9e2c", username="PilotAhmed"),
+            ),
+            LiveAircraftState(
+                aircraft_id="a1111111-1111-1111-1111-111111111111",
+                registration="A7-APB",
+                state=AircraftState.ON_GROUND,
+                is_on_ground=True,
+            ),
+        ],
+        generated_at=now,
+    )
+
+
+class TestLiveFleetEndpoint:
+    """E2E tests for GET /api/v1/fleet/live."""
+
+    async def test_requires_authentication(self, async_client: AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/fleet/live")
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_live_fleet_caches_and_serves_under_5ms(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        fetch_calls = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # First request: cache miss
+        resp1 = await async_client.get("/api/v1/fleet/live", headers=headers)
+        assert resp1.status_code == 200
+        body1 = resp1.json()
+        assert body1["success"] is True
+        assert body1["meta"]["cached"] is False
+        assert body1["data"]["total_aircraft"] == 3
+        assert body1["data"]["active_flights_count"] == 1
+        assert body1["data"]["stopped_aircraft_count"] == 1
+        assert body1["data"]["parked_aircraft_count"] == 1
+        assert len(body1["data"]["aircraft"]) == 3
+        assert fetch_calls == 1
+
+        # Second request: cache hit in < 5ms
+        start = time.perf_counter()
+        resp2 = await async_client.get("/api/v1/fleet/live", headers=headers)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        assert resp2.status_code == 200
+        body2 = resp2.json()
+        assert body2["meta"]["cached"] is True
+        assert body2["meta"]["cache_age_seconds"] >= 0.0
+        assert fetch_calls == 1
+        assert elapsed_ms < 5.0, f"Cached response took {elapsed_ms:.2f}ms (expected < 5ms)"
+
+    async def test_status_filter_and_validation_error(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/live?status=STOPPED", headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["total_aircraft"] == 3
+        assert len(data["aircraft"]) == 1
+        assert data["aircraft"][0]["registration"] == "A7-APC"
+
+        invalid = await async_client.get("/api/v1/fleet/live?status=INVALID", headers=headers)
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    async def test_non_admin_force_refresh_ignored_and_returns_cached(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        fetch_calls = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        gw_headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # Warm cache
+        resp1 = await async_client.get("/api/v1/fleet/live", headers=gw_headers)
+        assert resp1.status_code == 200
+        assert fetch_calls == 1
+
+        # Non-admin passing force_refresh=true must receive cached data without bypass
+        resp2 = await async_client.get(
+            "/api/v1/fleet/live?force_refresh=true", headers=gw_headers
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is True
+        assert fetch_calls == 1
+
+    async def test_admin_force_refresh_enforces_15s_global_debounce(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        clock_now = 100.0
+        fetch_calls = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        test_app.dependency_overrides[get_fleet_clock] = lambda: (lambda: clock_now)
+        admin_headers = {"Authorization": "Bearer admin_test_token_master"}
+
+        # Warm cache
+        resp1 = await async_client.get("/api/v1/fleet/live", headers=admin_headers)
+        assert resp1.status_code == 200
+        assert resp1.json()["meta"]["cached"] is False
+        assert fetch_calls == 1
+
+        # First admin force_refresh=true succeeds and bypasses cache
+        clock_now = 102.0
+        resp2 = await async_client.get(
+            "/api/v1/fleet/live?force_refresh=true", headers=admin_headers
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is False
+        assert fetch_calls == 2
+
+        # Rapid second admin force_refresh=true within 15s is debounced -> cached
+        clock_now = 110.0
+        resp3 = await async_client.get(
+            "/api/v1/fleet/live?force_refresh=true", headers=admin_headers
+        )
+        assert resp3.status_code == 200
+        assert resp3.json()["meta"]["cached"] is True
+        assert fetch_calls == 2
+
+        # After >= 15s from last force_refresh (102.0 + 15.0 = 117.0), refresh is allowed again
+        clock_now = 117.0
+        resp4 = await async_client.get(
+            "/api/v1/fleet/live?force_refresh=true", headers=admin_headers
+        )
+        assert resp4.status_code == 200
+        assert resp4.json()["meta"]["cached"] is False
+        assert fetch_calls == 3
