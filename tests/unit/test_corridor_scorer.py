@@ -44,6 +44,21 @@ class TestHaversineAndBearing:
         dist = haversine_nm(OTHH[0], OTHH[1], EGLL[0], EGLL[1])
         assert 2815.0 <= dist <= 2845.0
 
+    @pytest.mark.parametrize(
+        ("lat1", "lon1", "lat2", "lon2"),
+        [
+            (0.0, 0.0, EGLL[0], EGLL[1]),
+            (OTHH[0], OTHH[1], 0.0, 0.0),
+            (0.0005, -0.0005, EGLL[0], EGLL[1]),
+            (OTHH[0], OTHH[1], -0.0009, 0.0009),
+        ],
+    )
+    def test_haversine_rejects_null_island(
+        self, lat1: float, lon1: float, lat2: float, lon2: float
+    ) -> None:
+        with pytest.raises(ValueError, match="Null Island"):
+            haversine_nm(lat1, lon1, lat2, lon2)
+
     def test_initial_bearing_cardinal_directions(self) -> None:
         # Due North
         assert initial_bearing_deg(0.0, 0.0, 10.0, 0.0) == pytest.approx(0.0, abs=0.01)

@@ -22,7 +22,14 @@ def is_null_island(lat: float, lon: float) -> bool:
 
 
 def haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate the Great Circle distance in nautical miles between two coordinates."""
+    """Calculate the Great Circle distance in nautical miles between two coordinates.
+
+    Raises:
+        ValueError: If either coordinate pair falls within Null Island (+/-0.001 deg of 0.0, 0.0).
+    """
+    if is_null_island(lat1, lon1) or is_null_island(lat2, lon2):
+        raise ValueError("Null Island coordinates are rejected in Great Circle distance calculations.")
+
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
