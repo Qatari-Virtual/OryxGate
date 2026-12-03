@@ -73,8 +73,7 @@ def _is_pilot_eligible(
         return True
     if known_org_member_ids is not None:
         return pilot_id in known_org_member_ids
-    # When no org roster is supplied and no crew is assigned, allow callsign match
-    return len(assigned_crew_ids) == 0
+    return False
 
 
 class LiveFleetService:

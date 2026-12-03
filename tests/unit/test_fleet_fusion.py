@@ -100,6 +100,20 @@ class TestPass1Association:
         assert matched == {}
         assert claimed == set()
 
+    def test_unassigned_crew_with_no_org_roster_is_rejected_in_pass_1(self) -> None:
+        """Default known_org_member_ids=None must not allow arbitrary public pilots."""
+        service = LiveFleetService()
+        aircraft = [{"id": "ac-1", "registration": "A7-APC"}]
+        flights = [{"flightId": "flt-999", "callsign": "A7APC", "userId": "random-public-user"}]
+
+        matched, claimed = service.run_pass_1(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+        )
+
+        assert matched == {}
+        assert claimed == set()
+
     def test_double_allocation_prevented(self) -> None:
         service = LiveFleetService()
         aircraft = [
