@@ -235,3 +235,77 @@ class TestLiveFleetEndpoint:
         assert resp4.status_code == 200
         assert resp4.json()["meta"]["cached"] is False
         assert fetch_calls == 3
+
+
+class TestStoppedAircraftEndpoint:
+    """E2E tests for GET /api/v1/fleet/stopped (TASK-5.2)."""
+
+    async def test_requires_authentication(self, async_client: AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/fleet/stopped")
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_returns_only_stopped_aircraft_with_human_readable_duration(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/stopped", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["meta"]["cached"] is False
+
+        data = body["data"]
+        assert data["count"] == 1
+        assert len(data["stopped_aircraft"]) == 1
+
+        stopped = data["stopped_aircraft"][0]
+        assert stopped["aircraft_id"] == "b8f047e1-8408-4122-83b3-8cbfa094dbe1"
+        assert stopped["registration"] == "A7-APC"
+        assert stopped["stopped_since"] == "2026-11-04T14:15:00Z"
+        assert stopped["stopped_duration_seconds"] == 4500.0
+        assert stopped["stopped_display_time"] == "1.2h ago"
+        assert stopped["stopped_at_tod"] is True
+        assert stopped["telemetry"]["latitude"] == 51.1537
+        assert stopped["telemetry"]["ground_speed"] == 0.0
+        assert stopped["last_pilot"]["username"] == "PilotAhmed"
+
+        # Second call hits shared snapshot cache
+        resp2 = await async_client.get("/api/v1/fleet/stopped", headers=headers)
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is True
+
+    async def test_returns_empty_list_when_no_aircraft_stopped(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return LiveFleetSnapshot.from_aircraft(
+                [
+                    LiveAircraftState(
+                        aircraft_id="ac-parked",
+                        registration="A7-APB",
+                        state=AircraftState.ON_GROUND,
+                        is_on_ground=True,
+                    )
+                ]
+            )
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/stopped", headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["count"] == 0
+        assert data["stopped_aircraft"] == []

@@ -1,18 +1,25 @@
-"""Live fleet REST endpoints and snapshot caching guardrails (TASK-5.1)."""
+"""Live fleet REST endpoints and snapshot caching guardrails (TASK-5.1, TASK-5.2)."""
 
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
-from app.core.cache import AsyncTTLCache
+from app.core.cache import AsyncTTLCache, CacheLookupResult
 from app.core.exceptions import current_iso_timestamp, get_request_id
 from app.core.security import CallerContext, get_current_token
-from app.models.fleet import AircraftState, LiveFleetSnapshot
+from app.models.fleet import (
+    AircraftState,
+    AircraftTelemetry,
+    LiveFleetSnapshot,
+    PilotMetadata,
+    ScheduleMetadata,
+)
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
 from app.services.fleet_fusion import LiveFleetService
@@ -34,6 +41,51 @@ class LiveFleetResponse(BaseModel):
 
     success: bool = Field(default=True, description="Request execution success flag")
     data: LiveFleetSnapshot = Field(..., description="Consolidated live fleet snapshot")
+    meta: ResponseMeta = Field(..., description="Response metadata and cache status")
+
+
+class StoppedAircraftItem(BaseModel):
+    """Stopped/holding aircraft item returned by GET /api/v1/fleet/stopped."""
+
+    aircraft_id: str = Field(..., description="Organization aircraft UUID")
+    registration: str = Field(..., description="Airframe registration")
+    stopped_since: datetime | None = Field(
+        default=None, description="UTC timestamp when the aircraft stopped"
+    )
+    stopped_duration_seconds: float | None = Field(
+        default=None, description="Elapsed stopped duration in seconds"
+    )
+    stopped_display_time: str | None = Field(
+        default=None, description="Human-readable stopped duration (e.g. '1.2h ago')"
+    )
+    stopped_at_tod: bool = Field(
+        default=False, description="Whether stopped aircraft is holding at Top of Descent"
+    )
+    telemetry: AircraftTelemetry | None = Field(
+        default=None, description="Last-known aircraft telemetry"
+    )
+    last_pilot: PilotMetadata | None = Field(
+        default=None, description="Last-known pilot metadata"
+    )
+    active_schedule: ScheduleMetadata | None = Field(
+        default=None, description="Active organization schedule metadata"
+    )
+
+
+class StoppedFleetData(BaseModel):
+    """Payload data for GET /api/v1/fleet/stopped."""
+
+    count: int = Field(..., ge=0, description="Number of stopped aircraft")
+    stopped_aircraft: list[StoppedAircraftItem] = Field(
+        default_factory=list, description="Stopped aircraft requiring pilot intervention"
+    )
+
+
+class StoppedFleetResponse(BaseModel):
+    """Standard response envelope for GET /api/v1/fleet/stopped."""
+
+    success: bool = Field(default=True, description="Request execution success flag")
+    data: StoppedFleetData = Field(..., description="Stopped aircraft payload")
     meta: ResponseMeta = Field(..., description="Response metadata and cache status")
 
 
@@ -204,10 +256,61 @@ async def get_live_fleet(
     return LiveFleetResponse(
         success=True,
         data=snapshot,
-        meta=ResponseMeta(
-            cached=lookup.status in ("hit", "stale"),
-            cache_age_seconds=round(lookup.age_seconds, 3),
-            timestamp=current_iso_timestamp(),
-            request_id=get_request_id(request),
+        meta=_build_meta(request, lookup),
+    )
+
+
+def _build_meta(request: Request, lookup: CacheLookupResult[LiveFleetSnapshot]) -> ResponseMeta:
+    return ResponseMeta(
+        cached=lookup.status in ("hit", "stale"),
+        cache_age_seconds=round(lookup.age_seconds, 3),
+        timestamp=current_iso_timestamp(),
+        request_id=get_request_id(request),
+    )
+
+
+@router.get(
+    "/stopped",
+    response_model=StoppedFleetResponse,
+    summary="Stopped / Holding Aircraft",
+    description="Return only aircraft currently stopped in the air (is_stopped == True) with human-readable duration strings.",
+)
+async def get_stopped_fleet(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
+) -> StoppedFleetResponse:
+    """Return stopped aircraft requiring pilot intervention from the live fleet snapshot."""
+    ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    lookup = await cache.get_or_fetch(
+        LIVE_SNAPSHOT_CACHE_KEY,
+        fleet_fetcher,
+        ttl=ttl,
+    )
+
+    stopped_items = [
+        StoppedAircraftItem(
+            aircraft_id=ac.aircraft_id,
+            registration=ac.registration,
+            stopped_since=ac.stopped_since,
+            stopped_duration_seconds=ac.stopped_duration_seconds,
+            stopped_display_time=ac.stopped_display_time,
+            stopped_at_tod=ac.stopped_at_tod,
+            telemetry=ac.telemetry,
+            last_pilot=ac.pilot,
+            active_schedule=ac.active_schedule,
+        )
+        for ac in lookup.value.aircraft
+        if ac.is_stopped
+    ]
+
+    return StoppedFleetResponse(
+        success=True,
+        data=StoppedFleetData(
+            count=len(stopped_items),
+            stopped_aircraft=stopped_items,
         ),
+        meta=_build_meta(request, lookup),
     )
