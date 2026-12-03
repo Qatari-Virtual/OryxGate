@@ -1,4 +1,4 @@
-"""Live fleet REST endpoints and snapshot caching guardrails (TASK-5.1, TASK-5.2)."""
+"""Live fleet REST endpoints and snapshot caching guardrails (TASK-5.1 - TASK-5.3)."""
 
 import asyncio
 import time
@@ -6,7 +6,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import status as http_status
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
@@ -16,6 +17,7 @@ from app.core.security import CallerContext, get_current_token
 from app.models.fleet import (
     AircraftState,
     AircraftTelemetry,
+    LiveAircraftState,
     LiveFleetSnapshot,
     PilotMetadata,
     ScheduleMetadata,
@@ -86,6 +88,14 @@ class StoppedFleetResponse(BaseModel):
 
     success: bool = Field(default=True, description="Request execution success flag")
     data: StoppedFleetData = Field(..., description="Stopped aircraft payload")
+    meta: ResponseMeta = Field(..., description="Response metadata and cache status")
+
+
+class AircraftDetailResponse(BaseModel):
+    """Standard response envelope for GET /api/v1/fleet/aircraft/{registration_or_id}."""
+
+    success: bool = Field(default=True, description="Request execution success flag")
+    data: LiveAircraftState = Field(..., description="Consolidated state for a single aircraft")
     meta: ResponseMeta = Field(..., description="Response metadata and cache status")
 
 
@@ -312,5 +322,57 @@ async def get_stopped_fleet(
             count=len(stopped_items),
             stopped_aircraft=stopped_items,
         ),
+        meta=_build_meta(request, lookup),
+    )
+
+
+def _normalize_reg_lookup(value: str) -> str:
+    return value.strip().replace("-", "").replace(" ", "").upper()
+
+
+@router.get(
+    "/aircraft/{registration_or_id}",
+    response_model=AircraftDetailResponse,
+    summary="Single Aircraft Detail",
+    description="Return telemetry, persistence state, and schedule status for a single aircraft by case-insensitive registration or UUID.",
+)
+async def get_aircraft_detail(
+    registration_or_id: str,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
+) -> AircraftDetailResponse:
+    """Lookup a single organization aircraft by registration or UUID."""
+    ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    lookup = await cache.get_or_fetch(
+        LIVE_SNAPSHOT_CACHE_KEY,
+        fleet_fetcher,
+        ttl=ttl,
+    )
+
+    raw_query = registration_or_id.strip()
+    raw_query_lower = raw_query.lower()
+    norm_reg = _normalize_reg_lookup(raw_query)
+
+    matched = next(
+        (
+            ac
+            for ac in lookup.value.aircraft
+            if ac.aircraft_id.lower() == raw_query_lower
+            or _normalize_reg_lookup(ac.registration) == norm_reg
+        ),
+        None,
+    )
+    if matched is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    return AircraftDetailResponse(
+        success=True,
+        data=matched,
         meta=_build_meta(request, lookup),
     )

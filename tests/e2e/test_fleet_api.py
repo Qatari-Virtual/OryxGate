@@ -309,3 +309,59 @@ class TestStoppedAircraftEndpoint:
         data = resp.json()["data"]
         assert data["count"] == 0
         assert data["stopped_aircraft"] == []
+
+
+class TestAircraftDetailEndpoint:
+    """E2E tests for GET /api/v1/fleet/aircraft/{registration_or_id} (TASK-5.3)."""
+
+    async def test_requires_authentication(self, async_client: AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/fleet/aircraft/A7-APC")
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_matches_registration_case_insensitive_hyphenless_and_uuid(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        for identifier in (
+            "A7-APC",
+            "a7-apc",
+            "A7APC",
+            "a7apc",
+            "b8f047e1-8408-4122-83b3-8cbfa094dbe1",
+        ):
+            resp = await async_client.get(
+                f"/api/v1/fleet/aircraft/{identifier}", headers=headers
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["success"] is True
+            assert body["data"]["aircraft_id"] == "b8f047e1-8408-4122-83b3-8cbfa094dbe1"
+            assert body["data"]["registration"] == "A7-APC"
+
+    async def test_non_existent_aircraft_returns_404_envelope(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/aircraft/A7-XYZ", headers=headers)
+        assert resp.status_code == 404
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "NOT_FOUND"
+        assert "A7-XYZ" in body["error"]["message"]
