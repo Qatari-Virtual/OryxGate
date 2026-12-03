@@ -472,3 +472,52 @@ class TestPass2Association:
         )
         assert matched_neg == {}
         assert claimed_neg == set()
+
+    def test_on_ground_flight_does_not_receive_heading_bonus(self) -> None:
+        """Heading alignment bonus (+100) only applies when the candidate flight is airborne."""
+        service = LiveFleetService()
+        aircraft = [
+            {
+                "id": "ac-1",
+                "registration": "A7-APA",
+                "isOnGround": True,
+                "state": "ON_GROUND",
+            }
+        ]
+        schedules = {
+            "ac-1": [
+                {
+                    "id": "sched-1",
+                    "callsign": "QTR101",
+                    "originLat": 0.0,
+                    "originLon": 1.0,
+                    "destinationLat": 0.0,
+                    "destinationLon": 20.0,
+                }
+            ]
+        }
+        # Position (8.0, 10.5) has ~30% corridor excess (>15%, <=500 NM => 0.0 corridor score),
+        # while heading=130.0 points within 45 deg of destination (0.0, 20.0).
+        flights = [
+            {
+                "flightId": "flt-ground",
+                "callsign": "PERSONAL9",
+                "userId": "pilot-1",
+                "isOnGround": True,
+                "latitude": 8.0,
+                "longitude": 10.5,
+                "altitude": 0.0,
+                "speed": 0.0,
+                "heading": 130.0,
+            }
+        ]
+
+        matched, claimed = service.run_pass_2(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+            schedules_by_aircraft=schedules,
+            known_org_member_ids={"pilot-1"},
+        )
+
+        assert matched == {}
+        assert claimed == set()
