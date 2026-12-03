@@ -8,9 +8,11 @@ from app.services.corridor_scorer import (
     is_null_island,
     score_corridor,
 )
+from app.services.fleet_fusion import LiveFleetService
 from app.services.token_manager import TokenLease, TokenManager
 
 __all__ = [
+    "LiveFleetService",
     "TokenLease",
     "TokenManager",
     "bearing_difference_deg",
