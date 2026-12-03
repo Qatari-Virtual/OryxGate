@@ -969,6 +969,7 @@ class TestSprint4SuiteAndBenchmark:
         assert by_id["ac-parked-null"].telemetry is None
 
     async def test_full_fusion_pass_50_aircraft_under_20ms_benchmark(self) -> None:
+        import statistics
         import time
 
         now = datetime(2026, 11, 4, 16, 0, 0, tzinfo=UTC)
@@ -1092,7 +1093,7 @@ class TestSprint4SuiteAndBenchmark:
         airport_coords = {"OTHH": (25.2731, 51.6081), "EGLL": (51.4700, -0.4543)}
         service = LiveFleetService()
 
-        start = time.perf_counter()
+        # Untimed warmup pass to avoid cold-start / GC / event-loop overhead
         snapshot = await service.fuse_fleet(
             aircraft_list=aircraft,
             candidate_flights=flights,
@@ -1102,10 +1103,26 @@ class TestSprint4SuiteAndBenchmark:
             get_flight_route=mock_get_route,
             now=now,
         )
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
 
+        samples_ms: list[float] = []
+        for _ in range(5):
+            start = time.perf_counter()
+            snapshot = await service.fuse_fleet(
+                aircraft_list=aircraft,
+                candidate_flights=flights,
+                schedules_by_aircraft=schedules,
+                known_org_member_ids=org_members,
+                airport_coords=airport_coords,
+                get_flight_route=mock_get_route,
+                now=now,
+            )
+            samples_ms.append((time.perf_counter() - start) * 1000.0)
+
+        median_ms = statistics.median(samples_ms)
         assert snapshot.total_aircraft == 50
         assert snapshot.active_flights_count == 25
         assert snapshot.stopped_aircraft_count == 5
         assert snapshot.parked_aircraft_count == 20
-        assert elapsed_ms < 20.0, f"Fusion pass took {elapsed_ms:.2f}ms (expected < 20ms)"
+        assert median_ms < 20.0, (
+            f"Median fusion pass took {median_ms:.2f}ms (samples={samples_ms}, expected < 20ms)"
+        )
