@@ -1,5 +1,10 @@
-"""Unit tests for LiveFleetService Pass 1 and Pass 2 association (TASK-4.4 & TASK-4.5)."""
+"""Unit tests for LiveFleetService Pass 1, Pass 2, and TOD detection (TASK-4.4 - TASK-4.6)."""
 
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+from app.models.fleet import AircraftState, LiveFleetSnapshot
 from app.services.fleet_fusion import LiveFleetService
 
 
@@ -355,3 +360,249 @@ class TestPass2Association:
 
         assert matched == {}
         assert claimed == set()
+
+
+class TestStoppedAtTODDetection:
+    """Tests for TASK-4.6: Stopped / AP+ TOD detection and Semaphore(2) throttling."""
+
+    async def test_stopped_aircraft_uses_final_non_null_island_breadcrumb(self) -> None:
+        now = datetime(2026, 11, 4, 15, 45, 0, tzinfo=UTC)
+        aircraft = [
+            {
+                "id": "ac-stopped",
+                "registration": "A7-APC",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": "flt-old-1",
+                "sessionId": "sess-expert",
+                "pilotId": "pilot-ahmed",
+                "pilotUsername": "PilotAhmed",
+            }
+        ]
+
+        async def mock_get_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+            assert session_id == "sess-expert"
+            assert flight_id == "flt-old-1"
+            return [
+                {
+                    "latitude": 48.0,
+                    "longitude": 10.0,
+                    "altitude": 38000,
+                    "track": 270.0,
+                    "date": "2026-11-04T13:00:00Z",
+                },
+                {
+                    "latitude": 51.1537,
+                    "longitude": -0.1821,
+                    "altitude": 12000,
+                    "track": 260.0,
+                    "date": "2026-11-04T14:15:00Z",
+                },
+                {
+                    "latitude": 0.0,
+                    "longitude": 0.0,
+                    "altitude": 0,
+                    "track": 0.0,
+                    "date": "2026-11-04T14:16:00Z",
+                },
+            ]
+
+        service = LiveFleetService()
+        stopped_states = await service.detect_stopped_aircraft(
+            unclaimed_aircraft=aircraft,
+            get_flight_route=mock_get_route,
+            now=now,
+        )
+
+        assert len(stopped_states) == 1
+        state = stopped_states[0]
+        assert state.state == AircraftState.STOPPED
+        assert state.is_stopped is True
+        assert state.is_actively_flying is False
+        assert state.stopped_at_tod is True
+        assert state.stopped_since == datetime(2026, 11, 4, 14, 15, 0, tzinfo=UTC)
+        assert state.stopped_duration_seconds == 5400.0
+        assert state.stopped_display_time == "1.5h ago"
+        assert state.telemetry is not None
+        assert state.telemetry.latitude == 51.1537
+        assert state.telemetry.longitude == -0.1821
+        assert state.telemetry.altitude == 12000.0
+        assert state.telemetry.ground_speed == 0.0
+        assert state.telemetry.vertical_speed == 0.0
+
+    async def test_stopped_aircraft_fallback_to_v3_when_no_valid_breadcrumbs(self) -> None:
+        now = datetime(2026, 11, 4, 15, 0, 0, tzinfo=UTC)
+        aircraft = [
+            {
+                "id": "ac-fallback",
+                "registration": "A7-APD",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": "flt-old-2",
+                "sessionId": "sess-expert",
+            }
+        ]
+        v3_positions = {
+            "ac-fallback": {
+                "latitude": 35.5,
+                "longitude": 30.2,
+                "altitude": 36000.0,
+                "heading": 295.0,
+                "updatedAt": "2026-11-04T14:30:00Z",
+            }
+        }
+
+        async def mock_get_route(_session_id: str, _flight_id: str) -> list[dict[str, Any]]:
+            return [{"latitude": 0.0, "longitude": 0.0, "date": "2026-11-04T14:40:00Z"}]
+
+        service = LiveFleetService()
+        stopped_states = await service.detect_stopped_aircraft(
+            unclaimed_aircraft=aircraft,
+            get_flight_route=mock_get_route,
+            v3_positions_by_aircraft=v3_positions,
+            now=now,
+        )
+
+        assert len(stopped_states) == 1
+        state = stopped_states[0]
+        assert state.state == AircraftState.STOPPED
+        assert state.is_stopped is True
+        assert state.stopped_at_tod is False
+        assert state.stopped_since == datetime(2026, 11, 4, 14, 30, 0, tzinfo=UTC)
+        assert state.stopped_duration_seconds == 1800.0
+        assert state.stopped_display_time == "30m ago"
+        assert state.telemetry is not None
+        assert state.telemetry.latitude == 35.5
+        assert state.telemetry.longitude == 30.2
+        assert state.telemetry.ground_speed == 0.0
+        assert state.telemetry.vertical_speed == 0.0
+
+    async def test_breadcrumb_queries_throttled_by_semaphore_2(self) -> None:
+        aircraft = [
+            {
+                "id": f"ac-{i}",
+                "registration": f"A7-AP{i}",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": f"flt-{i}",
+                "sessionId": "sess-expert",
+            }
+            for i in range(6)
+        ]
+
+        current_inflight = 0
+        max_inflight = 0
+
+        async def mock_get_route(_session_id: str, _flight_id: str) -> list[dict[str, Any]]:
+            nonlocal current_inflight, max_inflight
+            current_inflight += 1
+            max_inflight = max(max_inflight, current_inflight)
+            await asyncio.sleep(0.02)
+            current_inflight -= 1
+            return [
+                {
+                    "latitude": 25.27,
+                    "longitude": 51.60,
+                    "altitude": 10000,
+                    "date": "2026-11-04T14:00:00Z",
+                }
+            ]
+
+        service = LiveFleetService()
+        stopped_states = await service.detect_stopped_aircraft(
+            unclaimed_aircraft=aircraft,
+            get_flight_route=mock_get_route,
+            now=datetime(2026, 11, 4, 15, 0, 0, tzinfo=UTC),
+        )
+
+        assert len(stopped_states) == 6
+        assert max_inflight <= 2
+
+    async def test_fuse_fleet_end_to_end_produces_live_fleet_snapshot(self) -> None:
+        now = datetime(2026, 11, 4, 15, 0, 0, tzinfo=UTC)
+        aircraft = [
+            {
+                "id": "ac-1",
+                "registration": "A7-APA",
+                "liveryId": "liv-a359",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "pilotId": "pilot-1",
+            },
+            {
+                "id": "ac-2",
+                "registration": "A7-APB",
+                "liveryId": "liv-b777",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "pilotId": "pilot-2",
+            },
+            {
+                "id": "ac-3",
+                "registration": "A7-APC",
+                "state": "IN_FLIGHT",
+                "isOnGround": False,
+                "flightId": "flt-stopped",
+                "sessionId": "sess-expert",
+            },
+            {
+                "id": "ac-4",
+                "registration": "A7-APD",
+                "state": "ON_GROUND",
+                "isOnGround": True,
+            },
+        ]
+        flights = [
+            {
+                "flightId": "flt-1",
+                "callsign": "A7-APA",
+                "userId": "pilot-1",
+                "username": "Ayush",
+                "latitude": 25.26,
+                "longitude": 51.56,
+                "altitude": 38000,
+                "speed": 472.5,
+                "heading": 135.0,
+                "sessionName": "Expert Server",
+            },
+            {
+                "flightId": "flt-2",
+                "callsign": "PERSONAL2",
+                "userId": "pilot-2",
+                "username": "Ahmed",
+                "liveryId": "liv-b777",
+                "isOnGround": False,
+                "latitude": 40.0,
+                "longitude": 28.0,
+                "altitude": 36000,
+                "speed": 460.0,
+                "heading": 300.0,
+            },
+        ]
+
+        async def mock_get_route(_session_id: str, _flight_id: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "latitude": 51.1537,
+                    "longitude": -0.1821,
+                    "altitude": 12000,
+                    "track": 260.0,
+                    "date": "2026-11-04T14:00:00Z",
+                }
+            ]
+
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft,
+            candidate_flights=flights,
+            known_org_member_ids={"pilot-1", "pilot-2"},
+            get_flight_route=mock_get_route,
+            now=now,
+        )
+
+        assert isinstance(snapshot, LiveFleetSnapshot)
+        assert snapshot.total_aircraft == 4
+        assert snapshot.active_flights_count == 2
+        assert snapshot.stopped_aircraft_count == 1
+        assert snapshot.parked_aircraft_count == 1
+        assert snapshot.generated_at == now

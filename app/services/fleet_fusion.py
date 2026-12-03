@@ -1,11 +1,26 @@
-"""Live fleet state fusion engine (TASK-4.4 & TASK-4.5: Pass 1 & Pass 2 Association)."""
+"""Live fleet state fusion engine (TASK-4.4 - TASK-4.6)."""
 
-from collections.abc import Iterable, Mapping, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
+from app.models.fleet import (
+    AircraftState,
+    AircraftTelemetry,
+    LiveAircraftState,
+    LiveFleetSnapshot,
+    MultiplayerMetadata,
+    PilotMetadata,
+    ScheduleMetadata,
+)
+from app.models.oauth import normalize_utc_datetime
 from app.services.callsign_normalizer import clean_callsign_tokens
-from app.services.corridor_scorer import score_corridor
+from app.services.corridor_scorer import is_null_island, score_corridor
+
+RouteFetcher = Callable[[str, str], Awaitable[Sequence[Mapping[str, Any]]]]
+BREADCRUMB_CONCURRENCY_LIMIT: int = 2
 
 # Pass 2 heuristic scoring weights (docs/fleet-fusion-engine.md Section 3)
 SCORE_BASE_PILOT_MATCH: float = 20.0
@@ -415,3 +430,324 @@ class LiveFleetService:
             if _is_pilot_eligible(candidate.pilot_id, assigned_crew_ids, known_org_member_ids):
                 return candidate
         return None
+
+    async def detect_stopped_aircraft(
+        self,
+        unclaimed_aircraft: Sequence[Mapping[str, Any]],
+        *,
+        get_flight_route: RouteFetcher | None = None,
+        v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
+        schedules_by_aircraft: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        now: datetime | None = None,
+    ) -> list[LiveAircraftState]:
+        """Detect aircraft airborne in v3 but absent from live multiplayer.
+
+        Throttles concurrent route breadcrumb queries with ``asyncio.Semaphore(2)``
+        and falls back to v3 position metadata if no valid breadcrumbs are available.
+        """
+        now_utc = normalize_utc_datetime(now) if now is not None else datetime.now(UTC)
+        semaphore = asyncio.Semaphore(BREADCRUMB_CONCURRENCY_LIMIT)
+        positions_map = v3_positions_by_aircraft or {}
+        schedules_map = schedules_by_aircraft or {}
+
+        airborne_unclaimed = [
+            ac
+            for ac in unclaimed_aircraft
+            if _extract_id(ac, "id", "aircraft_id") and _is_aircraft_airborne(ac) is True
+        ]
+
+        async def _evaluate(aircraft: Mapping[str, Any]) -> LiveAircraftState:
+            aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
+            registration = _extract_id(aircraft, "registration") or aircraft_id
+            livery_id = _extract_optional_str(aircraft, "liveryId", "livery_content_id")
+            ac_schedules = schedules_map.get(aircraft_id, ())
+            v3_pos = positions_map.get(aircraft_id) or aircraft
+
+            flight_id = _extract_optional_str(
+                aircraft, "flightId", "lastFlightId", "flight_id", "last_flight_id"
+            )
+            session_id = _extract_optional_str(
+                aircraft, "sessionId", "lastSessionId", "session_id", "last_session_id"
+            )
+
+            breadcrumb: Mapping[str, Any] | None = None
+            if get_flight_route is not None and flight_id and session_id:
+                try:
+                    async with semaphore:
+                        route_points = await get_flight_route(session_id, flight_id)
+                    breadcrumb = _latest_valid_breadcrumb(route_points)
+                except Exception:
+                    breadcrumb = None
+
+            if breadcrumb is not None:
+                telemetry = _extract_telemetry(breadcrumb, zero_motion=True)
+                stopped_at_tod = True
+                raw_ts = (
+                    breadcrumb.get("date")
+                    or breadcrumb.get("timestamp")
+                    or breadcrumb.get("createdAt")
+                )
+            else:
+                telemetry = _extract_telemetry(v3_pos, zero_motion=True)
+                stopped_at_tod = False
+                raw_ts = (
+                    v3_pos.get("updatedAt")
+                    or v3_pos.get("updated_at")
+                    or aircraft.get("updatedAt")
+                    or aircraft.get("updated_at")
+                )
+
+            stopped_since: datetime | None = None
+            if raw_ts is not None:
+                try:
+                    stopped_since = normalize_utc_datetime(raw_ts)
+                except (TypeError, ValueError):
+                    stopped_since = None
+            if stopped_since is None:
+                stopped_since = now_utc
+
+            duration_seconds = max(0.0, (now_utc - stopped_since).total_seconds())
+            display_time = _format_stopped_duration(duration_seconds)
+
+            return LiveAircraftState(
+                aircraft_id=aircraft_id,
+                registration=registration,
+                livery_content_id=livery_id,
+                state=AircraftState.STOPPED,
+                is_on_ground=False,
+                is_stopped=True,
+                is_actively_flying=False,
+                telemetry=telemetry,
+                multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
+                pilot=_build_pilot_metadata(aircraft, ac_schedules),
+                active_schedule=_build_schedule_metadata(ac_schedules),
+                stopped_at_tod=stopped_at_tod,
+                stopped_since=stopped_since,
+                stopped_duration_seconds=duration_seconds,
+                stopped_display_time=display_time,
+            )
+
+        if not airborne_unclaimed:
+            return []
+        return list(await asyncio.gather(*(_evaluate(ac) for ac in airborne_unclaimed)))
+
+    async def fuse_fleet(
+        self,
+        aircraft_list: Sequence[Mapping[str, Any]],
+        candidate_flights: Sequence[Mapping[str, Any]],
+        *,
+        schedules_by_aircraft: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        known_org_member_ids: set[str] | frozenset[str] | None = None,
+        airport_coords: Mapping[str, tuple[float, float]] | None = None,
+        get_flight_route: RouteFetcher | None = None,
+        v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
+        now: datetime | None = None,
+    ) -> LiveFleetSnapshot:
+        """Run Pass 1, Pass 2, and Stopped/TOD detection to build a LiveFleetSnapshot."""
+        now_utc = normalize_utc_datetime(now) if now is not None else datetime.now(UTC)
+        schedules_map = schedules_by_aircraft or {}
+        positions_map = v3_positions_by_aircraft or {}
+
+        matched_p1, claimed = self.run_pass_1(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            schedules_by_aircraft=schedules_map,
+            known_org_member_ids=known_org_member_ids,
+        )
+        matched, _claimed = self.run_pass_2(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            schedules_by_aircraft=schedules_map,
+            known_org_member_ids=known_org_member_ids,
+            already_matched_aircraft=matched_p1,
+            claimed_v2_flight_ids=claimed,
+            airport_coords=airport_coords,
+        )
+
+        unclaimed_aircraft = [
+            ac
+            for ac in aircraft_list
+            if (ac_id := _extract_id(ac, "id", "aircraft_id")) and ac_id not in matched
+        ]
+        stopped_states = await self.detect_stopped_aircraft(
+            unclaimed_aircraft,
+            get_flight_route=get_flight_route,
+            v3_positions_by_aircraft=positions_map,
+            schedules_by_aircraft=schedules_map,
+            now=now_utc,
+        )
+        stopped_by_id = {state.aircraft_id: state for state in stopped_states}
+
+        consolidated: list[LiveAircraftState] = []
+        for aircraft in aircraft_list:
+            aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
+            if not aircraft_id:
+                continue
+
+            if aircraft_id in matched:
+                consolidated.append(
+                    _build_active_state(
+                        aircraft=aircraft,
+                        flight=matched[aircraft_id],
+                        schedules=schedules_map.get(aircraft_id, ()),
+                    )
+                )
+            elif aircraft_id in stopped_by_id:
+                consolidated.append(stopped_by_id[aircraft_id])
+            else:
+                consolidated.append(
+                    _build_parked_state(
+                        aircraft=aircraft,
+                        v3_pos=positions_map.get(aircraft_id) or aircraft,
+                        schedules=schedules_map.get(aircraft_id, ()),
+                    )
+                )
+
+        return LiveFleetSnapshot.from_aircraft(consolidated, generated_at=now_utc)
+
+
+def _latest_valid_breadcrumb(
+    route_points: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Return the final breadcrumb point with valid non-Null-Island coordinates."""
+    for point in reversed(route_points):
+        lat = _extract_float(point, "latitude")
+        lon = _extract_float(point, "longitude")
+        if lat is None or lon is None:
+            continue
+        if is_null_island(lat, lon):
+            continue
+        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+            return dict(point)
+    return None
+
+
+def _extract_telemetry(
+    source: Mapping[str, Any],
+    *,
+    zero_motion: bool = False,
+) -> AircraftTelemetry | None:
+    """Build AircraftTelemetry from a flight, breadcrumb, or v3 position mapping."""
+    lat = _extract_float(source, "latitude")
+    lon = _extract_float(source, "longitude")
+    if lat is None or lon is None or is_null_island(lat, lon):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+
+    alt = _extract_float(source, "altitude") or 0.0
+    heading = _extract_float(source, "heading", "track") or 0.0
+    heading = max(0.0, min(360.0, heading))
+    if zero_motion:
+        speed = 0.0
+        vs = 0.0
+    else:
+        speed = max(0.0, _extract_float(source, "speed", "groundSpeed", "ground_speed") or 0.0)
+        vs = _extract_float(source, "verticalSpeed", "vertical_speed") or 0.0
+
+    return AircraftTelemetry(
+        latitude=lat,
+        longitude=lon,
+        altitude=alt,
+        ground_speed=speed,
+        heading=heading,
+        vertical_speed=vs,
+    )
+
+
+def _build_pilot_metadata(
+    source: Mapping[str, Any],
+    schedules: Sequence[Mapping[str, Any]] = (),
+) -> PilotMetadata | None:
+    """Extract PilotMetadata from flight, aircraft, or schedule records."""
+    user_id = _extract_optional_str(source, "userId", "pilotId", "lastPilotId", "user_id")
+    username = _extract_optional_str(source, "username", "pilotUsername", "pilot_username")
+    if user_id is None:
+        for sched in schedules:
+            if uid := _extract_optional_str(sched, "pilotId", "userId", "assignedPilotId"):
+                user_id = uid
+                if username is None:
+                    username = _extract_optional_str(sched, "pilotUsername", "username")
+                break
+    if user_id is None:
+        return None
+    return PilotMetadata(user_id=user_id, username=username)
+
+
+def _build_schedule_metadata(
+    schedules: Sequence[Mapping[str, Any]],
+) -> ScheduleMetadata | None:
+    """Extract primary ScheduleMetadata from an aircraft's schedules."""
+    for sched in schedules:
+        callsign = _extract_optional_str(sched, "callsign")
+        if not callsign:
+            continue
+        return ScheduleMetadata(
+            id=_extract_optional_str(sched, "id", "scheduleId"),
+            callsign=callsign,
+            origin_icao=_extract_optional_str(sched, "originIcao", "origin_icao", "origin"),
+            destination_icao=_extract_optional_str(
+                sched, "destinationIcao", "destination_icao", "destination"
+            ),
+        )
+    return None
+
+
+def _build_active_state(
+    *,
+    aircraft: Mapping[str, Any],
+    flight: Mapping[str, Any],
+    schedules: Sequence[Mapping[str, Any]],
+) -> LiveAircraftState:
+    aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
+    registration = _extract_id(aircraft, "registration") or aircraft_id
+    return LiveAircraftState(
+        aircraft_id=aircraft_id,
+        registration=registration,
+        livery_content_id=_extract_optional_str(aircraft, "liveryId", "livery_content_id"),
+        state=AircraftState.IN_FLIGHT,
+        is_on_ground=False,
+        is_stopped=False,
+        is_actively_flying=True,
+        telemetry=_extract_telemetry(flight, zero_motion=False),
+        multiplayer=MultiplayerMetadata(
+            is_in_multiplayer=True,
+            flight_id=_extract_optional_str(flight, "flightId", "id", "flight_id"),
+            session_name=_extract_optional_str(flight, "sessionName", "session_name"),
+            callsign=_extract_optional_str(flight, "callsign"),
+        ),
+        pilot=_build_pilot_metadata(flight, schedules) or _build_pilot_metadata(aircraft),
+        active_schedule=_build_schedule_metadata(schedules),
+    )
+
+
+def _build_parked_state(
+    *,
+    aircraft: Mapping[str, Any],
+    v3_pos: Mapping[str, Any],
+    schedules: Sequence[Mapping[str, Any]],
+) -> LiveAircraftState:
+    aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
+    registration = _extract_id(aircraft, "registration") or aircraft_id
+    return LiveAircraftState(
+        aircraft_id=aircraft_id,
+        registration=registration,
+        livery_content_id=_extract_optional_str(aircraft, "liveryId", "livery_content_id"),
+        state=AircraftState.ON_GROUND,
+        is_on_ground=True,
+        is_stopped=False,
+        is_actively_flying=False,
+        telemetry=_extract_telemetry(v3_pos, zero_motion=True),
+        multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
+        pilot=_build_pilot_metadata(aircraft, schedules),
+        active_schedule=_build_schedule_metadata(schedules),
+    )
+
+
+def _format_stopped_duration(seconds: float) -> str:
+    """Format elapsed stopped duration as a concise human-readable string."""
+    if seconds < 60.0:
+        return f"{int(seconds)}s ago"
+    if seconds < 3600.0:
+        return f"{int(seconds // 60.0)}m ago"
+    return f"{seconds / 3600.0:.1f}h ago"
