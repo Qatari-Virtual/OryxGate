@@ -388,7 +388,7 @@ class LiveFleetService:
         flight_lat = _extract_float(flight, "latitude")
         flight_lon = _extract_float(flight, "longitude")
         if flight_lat is not None and flight_lon is not None and schedules:
-            heading = _extract_float(flight, "heading", "track")
+            heading = _extract_float(flight, "heading", "track") if flight_airborne else None
             best_corridor: float | None = None
             for sched in schedules:
                 endpoints = _resolve_schedule_endpoints(sched, airport_coords)
