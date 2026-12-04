@@ -78,10 +78,9 @@ jobs:
           fi
 
       - name: Run OpenCode Action (${{ steps.select-model.outputs.model }})
-        uses: dceoy/opencode-action@163f9a9cd3d3f497e2847635585419f951371d2f # v0.8.1
+        uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e # v1.1.0
         with:
           model: ${{ steps.select-model.outputs.model }}
-          opencode-version: "latest"
           review-only: "true"
           use-github-token: "true"
           prompt: ${{ steps.issue-context.outputs.context }}
