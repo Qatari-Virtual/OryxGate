@@ -2,7 +2,9 @@
 
 import time
 from datetime import UTC, datetime
+from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
@@ -309,6 +311,256 @@ class TestStoppedAircraftEndpoint:
         data = resp.json()["data"]
         assert data["count"] == 0
         assert data["stopped_aircraft"] == []
+
+
+class TestDefaultFleetFetcherWiring:
+    """Verify get_fleet_fetcher wires IF v3 members, positions, and session names."""
+
+    async def test_default_fetcher_wires_members_positions_and_session_name(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        import app.api.v1.fleet as fleet_module
+
+        mock_db = MagicMock()
+        mock_db.connect = AsyncMock()
+        mock_db.close = AsyncMock()
+        monkeypatch.setattr(fleet_module, "DatabaseManager", lambda _settings: mock_db)
+        monkeypatch.setattr(fleet_module, "IFLiveTokensModel", lambda _db: MagicMock())
+        monkeypatch.setattr(
+            fleet_module,
+            "TokenManager",
+            lambda *_args, **_kwargs: MagicMock(),
+        )
+
+        mock_if = MagicMock()
+        mock_if.__aenter__ = AsyncMock(return_value=mock_if)
+        mock_if.__aexit__ = AsyncMock(return_value=None)
+        mock_if.list_organization_aircraft = AsyncMock(
+            return_value=[
+                {
+                    "id": "ac-1",
+                    "aircraftId": "liv-1",
+                    "registration": "A7-ANN",
+                    "visibility": 1,
+                },
+                {
+                    "id": "ac-2",
+                    "aircraftId": "liv-2",
+                    "registration": "A7-APC",
+                    "visibility": 1,
+                },
+                {
+                    "id": "ac-3",
+                    "aircraftId": "liv-3",
+                    "registration": "A7-BCD",
+                    "visibility": 2,
+                },
+            ]
+        )
+        mock_if.list_organization_members = AsyncMock(
+            return_value=[
+                {"userId": "u-1", "username": "PilotOne"},
+                {"userId": "u-2", "username": "PilotTwo"},
+            ]
+        )
+        mock_if.list_organization_schedules = AsyncMock(return_value=[])
+        mock_if.get_sessions = AsyncMock(
+            return_value=[{"id": "sess-1", "name": "Expert Server"}]
+        )
+        mock_if.get_flights = AsyncMock(
+            return_value=[
+                {
+                    "flightId": "flt-1",
+                    "userId": "u-1",
+                    "username": "PilotOne",
+                    "liveryId": "liv-1",
+                    "callsign": "A7-ANN",
+                    "latitude": 25.5,
+                    "longitude": 51.8,
+                    "altitude": 36000.0,
+                    "speed": 470.0,
+                    "heading": 90.0,
+                }
+            ]
+        )
+
+        async def mock_pos(ac_id: str) -> dict[str, Any]:
+            if ac_id == "ac-2":
+                return {
+                    "id": "ac-2",
+                    "state": 4,
+                    "isOnGround": False,
+                    "latitude": 28.0,
+                    "longitude": 48.0,
+                    "altitude": 35000.0,
+                    "heading": 110.0,
+                    "speed": 0.0,
+                    "lastPilotId": "u-2",
+                    "lastPilotUsername": "PilotTwo",
+                    "updatedAt": "2026-12-03T14:00:00Z",
+                }
+            return {
+                "id": ac_id,
+                "state": 2,
+                "isOnGround": False,
+                "latitude": 25.5,
+                "longitude": 51.8,
+                "altitude": 36000.0,
+                "heading": 90.0,
+                "speed": 470.0,
+                "lastPilotId": "u-1",
+                "lastPilotUsername": "PilotOne",
+                "updatedAt": "2026-12-03T14:59:00Z",
+            }
+
+        mock_if.get_aircraft_position = AsyncMock(side_effect=mock_pos)
+        monkeypatch.setattr(fleet_module, "IFLiveClient", lambda *_args, **_kwargs: mock_if)
+
+        test_app.dependency_overrides.pop(get_fleet_fetcher, None)
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        resp = await async_client.get("/api/v1/fleet/live", headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["active_flights_count"] == 1
+        assert data["stopped_aircraft_count"] == 1
+        assert data["parked_aircraft_count"] == 1
+
+        by_reg = {ac["registration"]: ac for ac in data["aircraft"]}
+        assert by_reg["A7-ANN"]["multiplayer"]["session_name"] == "Expert Server"
+        assert by_reg["A7-APC"]["state"] == "STOPPED"
+        assert by_reg["A7-BCD"]["state"] == "ON_GROUND"
+        # Hangared aircraft (visibility == 2) should not have its position queried
+        queried_ids = [call.args[0] for call in mock_if.get_aircraft_position.call_args_list]
+        assert "ac-3" not in queried_ids
+
+    async def test_session_404_is_skipped_gracefully(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If one session returns 404 on /flights, remaining sessions still succeed."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        import app.api.v1.fleet as fleet_module
+        from app.core.exceptions import IFLiveAPIError
+
+        mock_db = MagicMock()
+        mock_db.connect = AsyncMock()
+        mock_db.close = AsyncMock()
+        monkeypatch.setattr(fleet_module, "DatabaseManager", lambda _settings: mock_db)
+        monkeypatch.setattr(fleet_module, "IFLiveTokensModel", lambda _db: MagicMock())
+        monkeypatch.setattr(fleet_module, "TokenManager", lambda *_args, **_kwargs: MagicMock())
+
+        mock_if = MagicMock()
+        mock_if.__aenter__ = AsyncMock(return_value=mock_if)
+        mock_if.__aexit__ = AsyncMock(return_value=None)
+        mock_if.list_organization_aircraft = AsyncMock(
+            return_value=[{"id": "ac-1", "aircraftId": "liv-1", "registration": "A7-ANN", "visibility": 1}]
+        )
+        mock_if.list_organization_members = AsyncMock(return_value=[{"userId": "u-1"}])
+        mock_if.list_organization_schedules = AsyncMock(return_value=[])
+        mock_if.get_aircraft_position = AsyncMock(
+            return_value={"id": "ac-1", "state": 2, "isOnGround": False}
+        )
+        mock_if.get_sessions = AsyncMock(
+            return_value=[
+                {"id": "sess-stale", "name": "Stale"},
+                {"id": "sess-expert", "name": "Expert"},
+            ]
+        )
+
+        async def mock_flights(sid: str) -> list[dict[str, Any]]:
+            if sid == "sess-stale":
+                raise IFLiveAPIError("Not found", status_code=404)
+            return [
+                {
+                    "flightId": "ac-1",
+                    "userId": "u-1",
+                    "callsign": "A7-ANN",
+                    "latitude": 25.5,
+                    "longitude": 51.8,
+                    "altitude": 36000.0,
+                    "speed": 470.0,
+                    "heading": 90.0,
+                }
+            ]
+
+        mock_if.get_flights = AsyncMock(side_effect=mock_flights)
+        monkeypatch.setattr(fleet_module, "IFLiveClient", lambda *_args, **_kwargs: mock_if)
+
+        test_app.dependency_overrides.pop(get_fleet_fetcher, None)
+        resp = await async_client.get(
+            "/api/v1/fleet/live",
+            headers={"Authorization": "Bearer gw_test_token_alpha"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["active_flights_count"] == 1
+
+
+class TestFleetCacheWarmer:
+    """Verify traffic-gated background cache warming and 3-minute idle auto-stop."""
+
+    async def test_warmer_refreshes_while_active_and_stops_after_idle_timeout(self) -> None:
+        import asyncio
+
+        from app.api.v1.fleet import LIVE_SNAPSHOT_CACHE_KEY, FleetCacheWarmer
+        from app.core.cache import AsyncTTLCache
+
+        clock_now = 100.0
+        cache = AsyncTTLCache(default_ttl=20.0, clock=lambda: clock_now)
+        fetch_count = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetch_count
+            fetch_count += 1
+            return _sample_snapshot()
+
+        warmer = FleetCacheWarmer(
+            refresh_interval=0.02,
+            idle_timeout_seconds=180.0,
+            clock=lambda: clock_now,
+        )
+        warmer.record_activity(cache=cache, fetcher=mock_fetcher, ttl=20.0)
+        assert warmer.is_running is True
+
+        # Wait long enough for at least 1 background refresh while active
+        await asyncio.sleep(0.06)
+        assert fetch_count >= 1
+        assert cache.get(LIVE_SNAPSHOT_CACHE_KEY) is not None
+
+        # Advance clock past 3-minute idle timeout (180s)
+        clock_now = 285.0
+        await asyncio.sleep(0.05)
+        assert warmer.is_running is False
+        count_at_stop = fetch_count
+        await asyncio.sleep(0.05)
+        assert fetch_count == count_at_stop
+
+    async def test_fleet_live_starts_warmer_and_cleans_up(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        resp = await async_client.get(
+            "/api/v1/fleet/live",
+            headers={"Authorization": "Bearer gw_test_token_alpha"},
+        )
+        assert resp.status_code == 200
+        warmer = getattr(test_app.state, "fleet_warmer", None)
+        assert warmer is not None
+        assert warmer.is_running is True
+        await warmer.stop()
+        assert warmer.is_running is False
 
 
 class TestAircraftDetailEndpoint:

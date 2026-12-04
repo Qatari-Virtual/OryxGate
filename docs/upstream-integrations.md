@@ -63,7 +63,7 @@ Provides persistence and retrieval operations on the `live_if_oauth_tokens` MySQ
 #### `TokenManager` Specification (`app/services/token_manager.py`)
 Manages the lifecycle, rotation, validity tracking, and automatic refresh of the signed-in org admin token pool for Infinite Flight v3:
 
-- **Constructor:** `TokenManager(token_model: IFLiveTokensModel, *, client_id: str | None = None, auth_base_url: str = "https://api.infiniteflight.com/auth/v2", refresh_buffer_seconds: int = 60, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
+- **Constructor:** `TokenManager(token_model: IFLiveTokensModel, *, client_id: str | None = None, client_secret: str | None = None, auth_base_url: str = "https://api.infiniteflight.com/auth/v2", refresh_buffer_seconds: int = 60, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
 - **Public Methods:**
   - `get_next_token() -> TokenLease`: Selects the next valid, non-pending admin token via round-robin rotation, refreshes if expiring within 60s, marks invalid & fails over to the next valid admin on `invalid_grant`/401, and returns `TokenLease(pilot_id, access_token)` (or raises `IFLiveAuthError` if no valid tokens remain).
   - `get_access_token(pilot_id: int | None = None) -> str`: If `pilot_id` is provided, returns/refreshes that specific admin's token; if `None`, delegates to `get_next_token().access_token`.
@@ -76,13 +76,14 @@ Manages the lifecycle, rotation, validity tracking, and automatic refresh of the
 ### Rate Limit Handling (429) & `IFLiveClient` (`app/upstream/if_v3_client.py`)
 Infinite Flight v3 returns a `429` status when throttled. The response body contains a wait interval string (e.g. `"Please retry after 5 seconds"`).
 - OryxGate parses the required wait duration from the `Retry-After` header or response body using regex `(\d+)\s*second` (falling back to exponential backoff `base_backoff * 2^attempt` + jitter).
-- It executes an asynchronous backoff (`asyncio.sleep(retry_seconds)`) and retries up to 3 times before raising `IFLiveRateLimitError`.
+- When multiple valid admin tokens exist in `TokenManager`, `IFLiveClient` marks the rate-limited `pilot_id` on cooldown and **immediately fails over to the next available admin token without sleeping**. It only sleeps and retries when all valid admin tokens in the pool are on cooldown (up to 3 times before raising `IFLiveRateLimitError`).
 - On `401 Unauthorized`, `IFLiveClient` marks the leased admin token invalid via `TokenManager.mark_token_invalid(pilot_id, reason)` and fails over to the next valid admin token in the pool.
 - **Response Envelope & Serialization:** PublicApi v3 responses use `{ "errorCode": 0, "result": ... }`. `IFLiveClient` deserializes payloads with `orjson.loads` (`< 5ms` for 1,500+ flight payloads) and raises `IFLiveAPIError` if `errorCode != 0`.
 - **Live Organization Endpoints (User Token + Org Scopes):**
-  - `GET /live/organizations/{organization_id}/aircraft` (`list_organization_aircraft`)
-  - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`)
-  - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`)
+  - `GET /live/organizations/{organization_id}/aircraft` (`list_organization_aircraft`, scope `live:aircraft.read`)
+  - `GET /live/organizations/{organization_id}/members` (`list_organization_members`, scope `live:members.read`)
+  - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`, scope `live:aircraft.read`)
+  - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`, scope `live:schedules.read`, paginated `Page` of `Schedule`, auto-paginates when `page` is omitted)
 - **Public Data Endpoints (User Token or Server-to-Server, No Scope Required):**
   - `GET /sessions` (`get_sessions`)
   - `GET /sessions/{session_id}/flights` (`get_flights`)
@@ -90,6 +91,24 @@ Infinite Flight v3 returns a `429` status when throttled. The response body cont
   - `GET /sessions/{session_id}/flights/{flight_id}/flightplan` (`get_flight_plan`)
   - `GET /users/{user_id}/flights` (`get_user_flights`)
 - **Error Hierarchy (`app/core/exceptions.py`):** `IFLiveAPIError` (base structured upstream error) and `IFLiveRateLimitError(IFLiveAPIError)`.
+
+#### PublicApi v3 Payload Contracts & Enums
+Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.com/llms/live-api-v3.txt`):
+- **`Aircraft` (`GET /live/organizations/{organizationId}/aircraft`):**
+  - `id` (uuid): Persistent organization aircraft ID (use as `{aircraftId}` in `/live/aircraft/{aircraftId}/position` and schedule endpoints).
+  - `aircraftId` (uuid): Infinite Flight aircraft or livery content identifier (matches `FlightEntry.liveryId` in multiplayer).
+  - `registration` (string), `status` (`0 Active, 1 Deleted`), `visibility` (`PersistentAircraftVisibility`: `0 Unknown, 1 Visible, 2 Hangared`), `isFleetActiveSlot` (bool).
+  - *Note:* Roster objects contain **no** live position, `isOnGround`, `state`, or pilot fields.
+- **`AircraftPosition` (`GET /live/aircraft/{aircraftId}/position`):**
+  - `id` (uuid), `state` (`AircraftPersistenceState`: `0 Unknown, 1 OnGround, 2 InFlight, 3 Cancelled, 4 Stopped, 5 Maintenance`), `isOnGround` (bool), `latitude`, `longitude`, `altitude`, `heading`, `speed`, `verticalSpeed`, `lastPilotId` (uuid?), `lastPilotUsername` (string?), `updatedAt` (UTC ISO 8601).
+  - *Caching & Throttling:* Per-aircraft position calls are cached for `>= 30s` (`CACHE_TTL_POSITIONS`), bounded by `asyncio.Semaphore(4)`, skipped for hangared aircraft (`visibility == 2`), and degrade gracefully to `None` on individual upstream failures.
+- **`OrganizationMember` (`GET /live/organizations/{organizationId}/members`):**
+  - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
+- **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
+  - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
+  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived` — note there is no `5`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
+- **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
+  - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
 
 ---
 

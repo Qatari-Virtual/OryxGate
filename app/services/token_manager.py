@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -34,19 +35,43 @@ class TokenManager:
         token_model: IFLiveTokensModel,
         *,
         client_id: str | None = None,
+        client_secret: str | None = None,
         auth_base_url: str = DEFAULT_IF_AUTH_BASE_URL,
         refresh_buffer_seconds: int = 60,
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = 15.0,
+        cooldowns: dict[int, float] | None = None,
     ) -> None:
         self._token_model = token_model
         self._client_id = client_id
+        self._client_secret = client_secret
         self._auth_base_url = auth_base_url.rstrip("/")
         self._refresh_buffer_seconds = refresh_buffer_seconds
         self._http_client = http_client
         self._request_timeout = request_timeout
         self._locks: dict[int, asyncio.Lock] = {}
+        self._rotation_lock = asyncio.Lock()
         self._rotation_cursor: int | None = None
+        self._cooldowns: dict[int, float] = cooldowns if cooldowns is not None else {}
+        self._last_valid_pilot_ids: list[int] = []
+
+    def _prune_expired_cooldowns(self) -> None:
+        now = time.monotonic()
+        expired = [pid for pid, until in self._cooldowns.items() if until <= now]
+        for pid in expired:
+            del self._cooldowns[pid]
+
+    def mark_rate_limited(self, pilot_id: int, retry_after_seconds: float) -> None:
+        """Place a pilot_id on temporary rate-limit cooldown."""
+        until = time.monotonic() + max(0.0, retry_after_seconds)
+        existing = self._cooldowns.get(pilot_id, 0.0)
+        if until > existing:
+            self._cooldowns[pilot_id] = until
+
+    def has_available_token(self) -> bool:
+        """Return True if at least one recently-seen valid admin is not on rate-limit cooldown."""
+        self._prune_expired_cooldowns()
+        return any(pid not in self._cooldowns for pid in self._last_valid_pilot_ids)
 
     def _get_lock(self, pilot_id: int) -> asyncio.Lock:
         """Return or create the asyncio.Lock for a given pilot_id."""
@@ -58,47 +83,54 @@ class TokenManager:
 
     async def get_next_token(self) -> TokenLease:
         """Select the next valid admin token via round-robin, refreshing and failing over as needed."""
-        raw_rows = await self._token_model.get_valid_tokens()
-        candidates = sorted(
-            (
-                record
-                for row in raw_rows
-                if (record := OAuthTokenRecord.model_validate(row)).is_valid
-                and not record.is_pending
-            ),
-            key=lambda r: r.pilot_id,
-        )
-
-        if not candidates:
-            raise IFLiveAuthError(
-                "No valid Infinite Flight OAuth tokens available in pool. "
-                "At least one organization admin must sign in."
+        async with self._rotation_lock:
+            raw_rows = await self._token_model.get_valid_tokens()
+            candidates = sorted(
+                (
+                    record
+                    for row in raw_rows
+                    if (record := OAuthTokenRecord.model_validate(row)).is_valid
+                    and not record.is_pending
+                ),
+                key=lambda r: r.pilot_id,
             )
 
-        ordered = self._order_from_cursor(candidates)
-        last_error: IFLiveAuthError | None = None
-
-        for candidate in ordered:
-            try:
-                access_token = await self._ensure_fresh_token(candidate.pilot_id)
-            except IFLiveAuthError as exc:
-                last_error = exc
-                logger.warning(
-                    "Skipping pilot_id=%s during token rotation: %s",
-                    candidate.pilot_id,
-                    exc,
+            if not candidates:
+                raise IFLiveAuthError(
+                    "No valid Infinite Flight OAuth tokens available in pool. "
+                    "At least one organization admin must sign in."
                 )
-                continue
 
-            self._rotation_cursor = candidate.pilot_id
-            return TokenLease(pilot_id=candidate.pilot_id, access_token=access_token)
+            self._last_valid_pilot_ids = [c.pilot_id for c in candidates]
+            self._prune_expired_cooldowns()
+            ordered = self._order_from_cursor(candidates)
+            non_cooled = [c for c in ordered if c.pilot_id not in self._cooldowns]
+            prioritized = non_cooled if non_cooled else sorted(
+                ordered, key=lambda c: self._cooldowns.get(c.pilot_id, 0.0)
+            )
+            last_error: IFLiveAuthError | None = None
 
-        raise IFLiveAuthError(
-            f"No valid Infinite Flight OAuth tokens available after checking "
-            f"{len(ordered)} admin(s). Last error: {last_error}",
-            error_code=last_error.error_code if last_error else None,
-            status_code=last_error.status_code if last_error else None,
-        )
+            for candidate in prioritized:
+                try:
+                    access_token = await self._ensure_fresh_token(candidate.pilot_id)
+                except IFLiveAuthError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Skipping pilot_id=%s during token rotation: %s",
+                        candidate.pilot_id,
+                        exc,
+                    )
+                    continue
+
+                self._rotation_cursor = candidate.pilot_id
+                return TokenLease(pilot_id=candidate.pilot_id, access_token=access_token)
+
+            raise IFLiveAuthError(
+                f"No valid Infinite Flight OAuth tokens available after checking "
+                f"{len(ordered)} admin(s). Last error: {last_error}",
+                error_code=last_error.error_code if last_error else None,
+                status_code=last_error.status_code if last_error else None,
+            )
 
     def _order_from_cursor(self, candidates: list[OAuthTokenRecord]) -> list[OAuthTokenRecord]:
         """Order sorted candidates starting immediately after the last-used pilot_id."""
@@ -227,6 +259,8 @@ class TokenManager:
         }
         if self._client_id:
             form_data["client_id"] = self._client_id
+        if self._client_secret:
+            form_data["client_secret"] = self._client_secret
 
         try:
             if self._http_client is not None:

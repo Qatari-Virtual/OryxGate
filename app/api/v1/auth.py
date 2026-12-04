@@ -24,7 +24,10 @@ from app.upstream.database import DatabaseManager
 
 logger = logging.getLogger("oryxgate.api.v1.auth")
 
-DEFAULT_OAUTH_SCOPES = "openid profile offline_access"
+DEFAULT_OAUTH_SCOPES = (
+    "openid profile offline_access "
+    "live:organizations.read live:aircraft.read live:schedules.read live:members.read"
+)
 PKCE_STATE_TTL_SECONDS = 900
 RPM_PER_VALID_ADMIN = 20
 
@@ -126,6 +129,11 @@ def get_token_manager(
     manager = TokenManager(
         token_model,
         client_id=settings.if_client_id,
+        client_secret=(
+            settings.if_client_secret.get_secret_value()
+            if settings.if_client_secret is not None
+            else None
+        ),
         auth_base_url=settings.if_auth_base_url,
     )
     request.app.state.token_manager = manager
@@ -247,6 +255,7 @@ async def _exchange_authorization_code(
     *,
     auth_base_url: str,
     client_id: str,
+    client_secret: str | None = None,
     code: str,
     redirect_uri: str,
     code_verifier: str,
@@ -261,6 +270,8 @@ async def _exchange_authorization_code(
         "redirect_uri": redirect_uri,
         "code_verifier": code_verifier,
     }
+    if client_secret:
+        form_data["client_secret"] = client_secret
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -412,6 +423,11 @@ async def if_oauth_callback(
     payload = await _exchange_authorization_code(
         auth_base_url=settings.if_auth_base_url,
         client_id=client_id,
+        client_secret=(
+            settings.if_client_secret.get_secret_value()
+            if settings.if_client_secret is not None
+            else None
+        ),
         code=code,
         redirect_uri=resolved_redirect,
         code_verifier=pending_flow.verifier,

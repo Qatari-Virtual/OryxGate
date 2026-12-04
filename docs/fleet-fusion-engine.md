@@ -66,7 +66,12 @@ Airline designators are bidirectional:
 
 ## 3. Multi-Pass Flight Association Algorithm
 
-The engine associates active v2 flights with v3 organization aircraft using a deterministic two-pass algorithm. Each v2 flight can only be claimed once (`claimed_v2_flight_ids`).
+The engine associates active v2/v3 `FlightEntry` flights with v3 organization aircraft using a deterministic multi-pass algorithm. Each flight can only be claimed once (`claimed_v2_flight_ids`).
+
+### Pass 0: Direct Persistent Aircraft ID Match (`FlightEntry.flightId == Aircraft.id`)
+Per the IF Live API v3 specification, when a pilot flies an organization aircraft in multiplayer, `FlightEntry.flightId` equals the persistent `Aircraft.id`.
+- Any visible (non-hangared) organization aircraft whose `id` matches a candidate's `flightId` claims that flight immediately.
+- Candidate flights whose `flightId` matches *any* organization `Aircraft.id` are reserved and cannot be claimed by a different aircraft in Pass 1 or Pass 2.
 
 ### Pass 1: Direct Registration & Schedule Callsign Matches
 For each organization airframe:
@@ -83,19 +88,21 @@ Each unclaimed v2 flight associated with a known organization pilot is scored ag
 
 | Heuristic Factor | Condition | Score Delta |
 | :--- | :--- | :--- |
-| **Base Pilot Match** | Pilot ID matches aircraft assigned crew or last pilot | $+20$ |
-| **Aircraft Model Match** | Content Aircraft / Livery ID matches | $+150$ |
-| **Aircraft Model Mismatch**| Content Aircraft / Livery ID contradicts candidate | $-150$ |
-| **Airborne Phase Match** | Both candidate flight and airframe are airborne | $+100$ |
+| **Base Pilot Match** | Pilot ID matches aircraft assigned crew or `AircraftPosition.lastPilotId` | $+20$ |
+| **Aircraft Model Match** | `FlightEntry.liveryId` matches `Aircraft.aircraftId` (or `liveryId`) | $+150$ |
+| **Aircraft Model Mismatch**| `FlightEntry.liveryId` contradicts `Aircraft.aircraftId` (or `liveryId`) | $-150$ |
+| **Airborne Phase Match** | Both candidate flight and `AircraftPosition` are airborne | $+100$ |
 | **Ground Phase Contradiction**| Cruising candidate flight matched to parked ground airframe | $-150$ |
-| **Schedule In-Flight** | Active schedule status is `IN_FLIGHT` | $+100$ |
+| **Schedule In-Flight** | Open schedule `status` is `InFlight` (`6` in `ScheduledFlightStatus`, or string `"IN_FLIGHT"`) | $+100$ |
 | **Schedule Callsign Token**| Callsign token intersection with any schedule | $+200$ |
 | **Route Corridor Alignment**| Position within 8% excess of great-circle distance (origin $\rightarrow$ dest) | $+200$ |
 | **Route Corridor Reasonable**| Position within 15% excess of great-circle distance | $+100$ |
 | **Route Corridor Severe** | Position $> 500\text{ NM}$ off scheduled corridor | $-250$ |
 | **Heading Alignment** | Heading within $45^\circ$ of destination bearing while enroute | $+100$ |
 
-The airframe with the highest score $> 0$ wins the flight.
+The airframe with the highest score $> 0$ wins the flight. Hangared aircraft (`visibility == 2`) are excluded from Pass 1 and Pass 2. Aircraft explicitly marked `Stopped` (`AircraftPersistenceState.Stopped == 4`) are only eligible in Pass 2 for their own assigned crew or `lastPilotId`, preventing unrelated org members' personal flights from masking a stopped airframe.
+
+> **Ground Multiplayer State:** If a matched multiplayer flight is on the ground (`isOnGround == True`, or `v3_pos.isOnGround == True` with `speed < 40` kt, or `speed < 40` kt and `altitude < 10000` ft MSL to account for high-elevation airports), it is reported as `ON_GROUND` (`is_on_ground = True`, `is_actively_flying = False`) with live `multiplayer` and `telemetry` metadata rather than `IN_FLIGHT`.
 
 ---
 
@@ -112,7 +119,7 @@ Infinite Flight simulator APIs occasionally report corrupt coordinates at `(0.0,
 
 ## 5. Stopped Aircraft & AP+ TOD Detection Heuristic
 
-When an aircraft is airborne according to v3 persistence (`state == IN_FLIGHT` or `is_on_ground == False`), but **no active multiplayer flight is found in v2**:
+When an aircraft is **not hangared** (`visibility != 2`) and is either explicitly marked `Stopped` (`AircraftPersistenceState.Stopped == 4`) or airborne according to v3 `AircraftPosition` persistence (`state == 2 / IN_FLIGHT` or `isOnGround == False`), but **no active multiplayer flight is found in v2**:
 
 ```mermaid
 flowchart TD
