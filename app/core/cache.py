@@ -186,7 +186,6 @@ class AsyncTTLCache:
                     "Cache fetcher failed for key=%r: %s",
                     key,
                     exc,
-                    exc_info=True,
                 )
                 if allow_stale_on_error and stale_entry is not None:
                     now = self._clock()

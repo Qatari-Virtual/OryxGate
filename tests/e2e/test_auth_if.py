@@ -561,3 +561,67 @@ async def test_if_status_auth_and_non_exposure(
     assert "raw_secret_access_2" not in resp.text
     assert "raw_secret_refresh_2" not in resp.text
     assert "pending_ver" not in resp.text
+
+
+@respx.mock
+async def test_if_login_requests_live_org_scopes_and_callback_sends_client_secret(
+    token_model: InMemoryTokenModel,
+    pending_store: PendingPKCEStore,
+) -> None:
+    """Login requests live:* org scopes, and callback includes client_secret when configured."""
+    from pydantic import SecretStr
+
+    conf_settings = _make_settings().model_copy(
+        update={"if_client_secret": SecretStr("conf_secret_123")}
+    )
+    app = create_app(settings=conf_settings)
+    app.dependency_overrides[get_token_model] = lambda: token_model
+    app.dependency_overrides[get_pending_pkce_store] = lambda: pending_store
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        login_resp = await client.get(
+            "/api/v1/auth/if/login",
+            params={"pilot_id": 77},
+            headers={"Authorization": "Bearer admin_token_master"},
+        )
+        assert login_resp.status_code == 200
+        auth_url = login_resp.json()["data"]["authorization_url"]
+        query = parse_qs(urlparse(auth_url).query)
+        scopes = set(query["scope"][0].split())
+        assert {
+            "openid",
+            "profile",
+            "offline_access",
+            "live:organizations.read",
+            "live:aircraft.read",
+            "live:schedules.read",
+            "live:members.read",
+        }.issubset(scopes)
+
+        state = login_resp.json()["data"]["state"]
+        captured_form: dict[str, str] = {}
+
+        def capture_token(request: httpx.Request) -> httpx.Response:
+            parsed = parse_qs(request.content.decode())
+            captured_form.update({k: v[0] for k, v in parsed.items()})
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "access_conf_77",
+                    "refresh_token": "refresh_conf_77",
+                    "expires_in": 1800,
+                    "scope": "openid profile offline_access live:organizations.read",
+                },
+            )
+
+        respx.post(IF_TOKEN_URL).mock(side_effect=capture_token)
+
+        cb_resp = await client.get(
+            "/api/v1/auth/if/callback",
+            params={"code": "auth_code_77", "state": state},
+        )
+        assert cb_resp.status_code == 200
+        assert captured_form["client_secret"] == "conf_secret_123"

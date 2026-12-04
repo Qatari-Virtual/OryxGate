@@ -1126,3 +1126,381 @@ class TestSprint4SuiteAndBenchmark:
         assert median_ms < 20.0, (
             f"Median fusion pass took {median_ms:.2f}ms (samples={samples_ms}, expected < 20ms)"
         )
+
+    async def test_fuse_fleet_real_v3_schemas_active_stopped_parked_hangared(self) -> None:
+        """Exact IF PublicApi v3 shapes: Aircraft, AircraftPosition, Schedule, FlightEntry."""
+        now = datetime(2026, 12, 3, 15, 0, 0, tzinfo=UTC)
+        aircraft_list = [
+            # 1. Flying (matched via Pass 2 using Aircraft.aircraftId == FlightEntry.liveryId)
+            {
+                "id": "ac-flying",
+                "aircraftId": "liv-a35k",
+                "registration": "A7-ANN",
+                "status": 0,
+                "visibility": 1,
+                "isFleetActiveSlot": True,
+            },
+            # 2. Stopped (AircraftPosition.state == 4, not in multiplayer)
+            {
+                "id": "ac-stopped",
+                "aircraftId": "liv-a388",
+                "registration": "A7-APC",
+                "status": 0,
+                "visibility": 1,
+                "isFleetActiveSlot": True,
+            },
+            # 3. Parked (AircraftPosition.state == 1, isOnGround == True)
+            {
+                "id": "ac-parked",
+                "aircraftId": "liv-77w",
+                "registration": "A7-BAC",
+                "status": 0,
+                "visibility": 1,
+                "isFleetActiveSlot": True,
+            },
+            # 4. Hangared (visibility == 2, even if stale position exists, stays ON_GROUND)
+            {
+                "id": "ac-hangared",
+                "aircraftId": "liv-788",
+                "registration": "A7-BCD",
+                "status": 0,
+                "visibility": 2,
+                "isFleetActiveSlot": True,
+            },
+        ]
+        v3_positions = {
+            "ac-flying": {
+                "id": "ac-flying",
+                "state": 2,
+                "isOnGround": False,
+                "latitude": 35.0,
+                "longitude": 75.0,
+                "altitude": 38000.0,
+                "heading": 75.0,
+                "speed": 480.0,
+                "verticalSpeed": 0.0,
+                "lastPilotId": "pilot-santiago",
+                "lastPilotUsername": "Santiago_Mendoza",
+                "updatedAt": "2026-12-03T14:59:00Z",
+            },
+            "ac-stopped": {
+                "id": "ac-stopped",
+                "state": 4,
+                "isOnGround": False,
+                "latitude": 29.1,
+                "longitude": 45.2,
+                "altitude": 36000.0,
+                "heading": 120.0,
+                "speed": 0.0,
+                "verticalSpeed": 0.0,
+                "lastPilotId": "pilot-emmanuel",
+                "lastPilotUsername": "Emmanuel_Oladipo",
+                "updatedAt": "2026-12-03T14:00:00Z",
+            },
+            "ac-parked": {
+                "id": "ac-parked",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 25.2731,
+                "longitude": 51.6081,
+                "altitude": 13.0,
+                "heading": 340.0,
+                "speed": 0.0,
+                "verticalSpeed": 0.0,
+                "lastPilotId": "pilot-jack",
+                "lastPilotUsername": "Jack1107",
+                "updatedAt": "2026-12-03T14:00:00Z",
+            },
+            "ac-hangared": {
+                "id": "ac-hangared",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 25.2731,
+                "longitude": 51.6081,
+                "altitude": 13.0,
+                "heading": 0.0,
+                "speed": 0.0,
+                "verticalSpeed": 0.0,
+                "lastPilotId": "pilot-medle",
+                "lastPilotUsername": "Medle22X",
+                "updatedAt": "2026-12-01T14:00:00Z",
+            },
+        }
+        schedules_by_aircraft = {
+            "ac-flying": [
+                {
+                    "id": "sched-cancelled",
+                    "status": 9,
+                    "callsign": "QR999",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "KJFK",
+                    "crew": [],
+                    "sequence": 1,
+                },
+                {
+                    "id": "sched-active",
+                    "status": 6,
+                    "callsign": "QR892",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "ZBAD",
+                    "crew": [],
+                    "sequence": 2,
+                },
+            ]
+        }
+        candidate_flights = [
+            {
+                "flightId": "flt-mp-1",
+                "userId": "pilot-santiago",
+                "username": "Santiago_Mendoza",
+                "aircraftId": "type-a35k",
+                "liveryId": "liv-a35k",
+                "callsign": "QATAR 892 HEAVY",
+                "latitude": 35.1,
+                "longitude": 75.2,
+                "altitude": 38000.0,
+                "speed": 482.0,
+                "verticalSpeed": 0.0,
+                "heading": 74.0,
+                "sessionName": "Expert Server",
+            }
+        ]
+        org_members = {"pilot-santiago", "pilot-emmanuel", "pilot-jack", "pilot-medle"}
+
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            schedules_by_aircraft=schedules_by_aircraft,
+            known_org_member_ids=org_members,
+            v3_positions_by_aircraft=v3_positions,
+            now=now,
+        )
+
+        assert snapshot.total_aircraft == 4
+        assert snapshot.active_flights_count == 1
+        assert snapshot.stopped_aircraft_count == 1
+        assert snapshot.parked_aircraft_count == 2
+
+        by_reg = {ac.registration: ac for ac in snapshot.aircraft}
+
+        flying = by_reg["A7-ANN"]
+        assert flying.state == AircraftState.IN_FLIGHT
+        assert flying.livery_content_id == "liv-a35k"
+        assert flying.multiplayer.session_name == "Expert Server"
+        assert flying.pilot is not None and flying.pilot.username == "Santiago_Mendoza"
+        assert flying.active_schedule is not None and flying.active_schedule.id == "sched-active"
+
+        stopped = by_reg["A7-APC"]
+        assert stopped.state == AircraftState.STOPPED
+        assert stopped.is_stopped is True
+        assert stopped.livery_content_id == "liv-a388"
+        assert stopped.telemetry is not None and stopped.telemetry.latitude == 29.1
+        assert stopped.pilot is not None and stopped.pilot.username == "Emmanuel_Oladipo"
+        assert stopped.stopped_display_time == "1.0h ago"
+
+        parked = by_reg["A7-BAC"]
+        assert parked.state == AircraftState.ON_GROUND
+        assert parked.telemetry is not None and parked.telemetry.latitude == 25.2731
+        assert parked.pilot is not None and parked.pilot.username == "Jack1107"
+
+        hangared = by_reg["A7-BCD"]
+        assert hangared.state == AircraftState.ON_GROUND
+        assert hangared.is_on_ground is True
+
+    async def test_pass_0_flight_id_prevents_swap_and_ground_multiplayer_is_on_ground(self) -> None:
+        """Pass 0 claims FlightEntry.flightId == Aircraft.id; ground multiplayer is ON_GROUND."""
+        now = datetime(2026, 12, 3, 16, 0, 0, tzinfo=UTC)
+        aircraft_list = [
+            {
+                "id": "ac-ann",
+                "aircraftId": "liv-a35k",
+                "registration": "A7-ANN",
+                "visibility": 1,
+            },
+            {
+                "id": "ac-bvva",
+                "aircraftId": "liv-a35k",
+                "registration": "IF-BVVA",
+                "visibility": 1,
+            },
+            {
+                "id": "ac-bac",
+                "aircraftId": "liv-77w",
+                "registration": "A7-BAC",
+                "visibility": 1,
+            },
+        ]
+        v3_positions = {
+            "ac-ann": {
+                "id": "ac-ann",
+                "state": 4,
+                "isOnGround": False,
+                "latitude": 20.0,
+                "longitude": 80.0,
+                "altitude": 35000.0,
+                "lastPilotId": "pilot-santiago",
+                "lastPilotUsername": "Santiago_Mendoza",
+                "updatedAt": "2026-12-03T10:00:00Z",
+            },
+            "ac-bvva": {
+                "id": "ac-bvva",
+                "state": 2,
+                "isOnGround": False,
+                "latitude": -37.0,
+                "longitude": 174.7,
+                "altitude": 34000.0,
+                "lastPilotId": "pilot-santiago",
+                "lastPilotUsername": "Santiago_Mendoza",
+                "updatedAt": "2026-12-03T15:59:00Z",
+            },
+            "ac-bac": {
+                "id": "ac-bac",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 25.26,
+                "longitude": 51.61,
+                "altitude": 28.0,
+                "lastPilotId": "pilot-jack",
+                "lastPilotUsername": "Jack1107",
+                "updatedAt": "2026-12-03T15:59:00Z",
+            },
+        }
+        candidate_flights = [
+            {
+                "flightId": "ac-bvva",
+                "userId": "pilot-santiago",
+                "username": "Santiago_Mendoza",
+                "liveryId": "liv-a35k",
+                "callsign": "Qatari 081VA Heavy",
+                "latitude": -37.0,
+                "longitude": 174.7,
+                "altitude": 34000.0,
+                "speed": 450.0,
+                "heading": 110.0,
+                "sessionName": "Expert",
+            },
+            {
+                "flightId": "ac-bac",
+                "userId": "pilot-jack",
+                "username": "Jack1107",
+                "liveryId": "liv-77w",
+                "callsign": "Qatari 170VA Heavy",
+                "latitude": 25.26,
+                "longitude": 51.61,
+                "altitude": 28.0,
+                "speed": 0.0,
+                "heading": 247.0,
+                "sessionName": "Expert",
+            },
+        ]
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            known_org_member_ids={"pilot-santiago", "pilot-jack"},
+            v3_positions_by_aircraft=v3_positions,
+            now=now,
+        )
+
+        by_reg = {ac.registration: ac for ac in snapshot.aircraft}
+        assert by_reg["IF-BVVA"].state == AircraftState.IN_FLIGHT
+        assert by_reg["IF-BVVA"].multiplayer.flight_id == "ac-bvva"
+        assert by_reg["A7-ANN"].state == AircraftState.STOPPED
+        assert by_reg["A7-BAC"].state == AircraftState.ON_GROUND
+        assert by_reg["A7-BAC"].is_on_ground is True
+        assert by_reg["A7-BAC"].is_actively_flying is False
+        assert by_reg["A7-BAC"].multiplayer.is_in_multiplayer is True
+        assert snapshot.active_flights_count == 1
+        assert snapshot.stopped_aircraft_count == 1
+        assert snapshot.parked_aircraft_count == 1
+
+    async def test_stopped_aircraft_not_stolen_in_pass_2_and_high_elevation_ground_is_on_ground(
+        self,
+    ) -> None:
+        """Stopped (state=4) is not matched to unrelated org members; SBGR 2476ft 0kt is ON_GROUND."""
+        now = datetime(2026, 12, 3, 16, 20, 0, tzinfo=UTC)
+        aircraft_list = [
+            {
+                "id": "ac-apc",
+                "aircraftId": "liv-a388",
+                "registration": "A7-APC",
+                "visibility": 1,
+            },
+            {
+                "id": "ac-bba",
+                "aircraftId": "liv-77l",
+                "registration": "A7BBA",
+                "visibility": 1,
+            },
+        ]
+        v3_positions = {
+            "ac-apc": {
+                "id": "ac-apc",
+                "state": 4,
+                "isOnGround": False,
+                "latitude": 29.0,
+                "longitude": 45.0,
+                "altitude": 35000.0,
+                "lastPilotId": "pilot-emmanuel",
+                "lastPilotUsername": "Emmanuel_Oladipo",
+                "updatedAt": "2026-12-03T10:00:00Z",
+            },
+            "ac-bba": {
+                "id": "ac-bba",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": -23.4294,
+                "longitude": -46.4822,
+                "altitude": 2476.69,
+                "lastPilotId": "pilot-nyle",
+                "lastPilotUsername": "Nyle_Babar",
+                "updatedAt": "2026-12-03T16:19:00Z",
+            },
+        }
+        candidate_flights = [
+            # Unrelated org member flying same A380 livery
+            {
+                "flightId": "flt-unrelated-a380",
+                "userId": "pilot-adhil",
+                "username": "AdhilAviation",
+                "liveryId": "liv-a388",
+                "callsign": "Jetbus 050XY",
+                "latitude": 41.5,
+                "longitude": -81.2,
+                "altitude": 35000.0,
+                "speed": 538.0,
+                "heading": 68.0,
+                "sessionName": "Expert",
+            },
+            # A7BBA parked on ground at SBGR (2476 ft MSL, 0 kt)
+            {
+                "flightId": "ac-bba",
+                "userId": "pilot-nyle",
+                "username": "Nyle_Babar",
+                "liveryId": "liv-77l",
+                "callsign": "Qatari 100VA Heavy",
+                "latitude": -23.4294,
+                "longitude": -46.4822,
+                "altitude": 2476.69,
+                "speed": 0.0,
+                "heading": 323.8,
+                "sessionName": "Expert",
+            },
+        ]
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            known_org_member_ids={"pilot-emmanuel", "pilot-adhil", "pilot-nyle"},
+            v3_positions_by_aircraft=v3_positions,
+            now=now,
+        )
+
+        by_reg = {ac.registration: ac for ac in snapshot.aircraft}
+        assert by_reg["A7-APC"].state == AircraftState.STOPPED
+        assert by_reg["A7-APC"].pilot is not None
+        assert by_reg["A7-APC"].pilot.username == "Emmanuel_Oladipo"
+        assert by_reg["A7BBA"].state == AircraftState.ON_GROUND
+        assert by_reg["A7BBA"].is_on_ground is True
+        assert by_reg["A7BBA"].is_actively_flying is False

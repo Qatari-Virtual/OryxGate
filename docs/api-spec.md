@@ -152,6 +152,7 @@ Returns the consolidated live snapshot of the entire organization fleet, includi
     > [!WARNING]
     > **Admin Only & Debounced:** To prevent triggering upstream Infinite Flight rate-limit bans, `force_refresh=true` is **strictly restricted to tokens with `admin` scope** and is limited by a **mandatory global 15-second debounce window**. Non-admin requests with `force_refresh=true` will ignore this flag and receive cached data; multiple admin requests within 15 seconds will receive cached data with `meta.cached: true`.
   - `status` (string, optional): Filter by state (`STOPPED`, `IN_FLIGHT`, `ON_GROUND`).
+- **Traffic-Gated Background Refresh:** While clients are actively querying `/fleet/live` or `/fleet/stopped` (within a **180-second / 3-minute** activity window), a single-flight background warmer proactively refreshes `fleet:live:snapshot` shortly before its TTL expires (`cache.set` on completion) so clients continue receiving `< 5ms` cached responses. If no client requests arrive for 3 minutes, the warmer stops automatically until the next client request.
 - **Response (200 OK):**
 ```json
 {

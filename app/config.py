@@ -91,6 +91,10 @@ class Settings(BaseSettings):
         default=None,
         description="Infinite Flight Connect OAuth 2.0 client ID for v3 token refresh/PKCE flows.",
     )
+    if_client_secret: SecretStr | None = Field(
+        default=None,
+        description="Optional Infinite Flight Connect OAuth 2.0 client secret for confidential clients.",
+    )
     if_auth_base_url: str = Field(
         default="https://api.infiniteflight.com/auth/v2",
         description="Base URL for Infinite Flight Auth v2 OAuth endpoints.",

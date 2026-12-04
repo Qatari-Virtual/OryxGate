@@ -159,7 +159,7 @@ async def test_cache_coalesces_if_v3_fetches_and_serves_stale_on_outage(
 async def test_if_v3_token_refresh_429_backoff_and_401_failover(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Expired token refreshes via TokenManager, handles 429 backoff, and fails over on 401."""
+    """Expired token refreshes via TokenManager, fails over on 429 without sleeping, and fails over on 401."""
     sleep_calls: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
@@ -202,12 +202,12 @@ async def test_if_v3_token_refresh_429_backoff_and_401_failover(
 
     assert first == [{"id": "ac-1"}]
     assert second == [{"id": "ac-2"}]
-    assert sleep_calls == [2.0]
+    assert sleep_calls == []
     assert aircraft_route.calls[0].request.headers["Authorization"] == "Bearer refreshed_tok_1"
     assert aircraft_route.calls[1].request.headers["Authorization"] == "Bearer valid_tok_2"
-    assert aircraft_route.calls[2].request.headers["Authorization"] == "Bearer refreshed_tok_1"
-    assert aircraft_route.calls[3].request.headers["Authorization"] == "Bearer valid_tok_2"
-    assert token_model.invalidated[0][0] == 1
+    assert aircraft_route.calls[2].request.headers["Authorization"] == "Bearer valid_tok_2"
+    assert aircraft_route.calls[3].request.headers["Authorization"] == "Bearer refreshed_tok_1"
+    assert token_model.invalidated[0][0] == 2
 
 
 @respx.mock
