@@ -13,7 +13,7 @@ authors = [
     { name = "Qatar Airways Virtual / OryxGate Team" }
 ]
 dependencies = [
-    "fastapi>=0.110.0",
+    "fastapi>=0.110.0,<0.165.0",
     "uvicorn[standard]>=0.28.0",
     "orjson>=3.9.15",
     "pydantic>=2.6.0",
