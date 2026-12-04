@@ -81,6 +81,7 @@ jobs:
         uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e # v1.1.0
         with:
           model: ${{ steps.select-model.outputs.model }}
+          runtime: "v1"
           review-only: "true"
           use-github-token: "true"
           prompt: ${{ steps.issue-context.outputs.context }}
