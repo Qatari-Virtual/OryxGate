@@ -617,3 +617,112 @@ class TestAircraftDetailEndpoint:
         assert body["success"] is False
         assert body["error"]["code"] == "NOT_FOUND"
         assert "A7-XYZ" in body["error"]["message"]
+
+
+class TestCacheManagementEndpoints:
+    """E2E tests for GET /api/v1/cache/stats and POST /api/v1/cache/invalidate (TASK-5.5)."""
+
+    async def test_cache_routes_require_authentication(self, async_client: AsyncClient) -> None:
+        stats_resp = await async_client.get("/api/v1/cache/stats")
+        assert stats_resp.status_code == 401
+        assert stats_resp.json()["error"]["code"] == "UNAUTHORIZED"
+
+        inv_resp = await async_client.post("/api/v1/cache/invalidate")
+        assert inv_resp.status_code == 401
+        assert inv_resp.json()["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_cache_invalidate_requires_admin_scope(self, async_client: AsyncClient) -> None:
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        resp = await async_client.post("/api/v1/cache/invalidate", headers=headers)
+        assert resp.status_code == 403
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "FORBIDDEN"
+
+    async def test_cache_stats_tracks_hits_misses_and_snapshot_counts(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        fetcher_calls = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetcher_calls
+            fetcher_calls += 1
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        initial = await async_client.get("/api/v1/cache/stats", headers=headers)
+        assert initial.status_code == 200
+        init_data = initial.json()["data"]
+        assert init_data["cache_hits"] == 0
+        assert init_data["cache_misses"] == 0
+        assert init_data["refetch_count"] == 0
+        assert init_data["hit_ratio"] == 0.0
+        assert init_data["cached_aircraft_count"] == 0
+        assert init_data["cached_active_flights_count"] == 0
+        assert init_data["last_refetch_time"] is None
+        assert set(init_data["api_call_counts"].keys()) == {
+            "v3_aircraft",
+            "v3_schedules",
+            "v3_positions",
+            "v2_sessions",
+            "v2_flights",
+            "v2_routes",
+        }
+
+        # Trigger 1 miss + 2 hits on /fleet/live
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+        assert fetcher_calls == 1
+
+        after = await async_client.get("/api/v1/cache/stats", headers=headers)
+        assert after.status_code == 200
+        data = after.json()["data"]
+        assert data["cache_hits"] == 2
+        assert data["cache_misses"] == 1
+        assert data["refetch_count"] == 1
+        assert data["hit_ratio"] == pytest.approx(2 / 3)
+        assert data["active_keys"] >= 1
+        assert data["total_keys"] >= 1
+        assert data["last_refetch_time"] is not None
+        assert data["cached_aircraft_count"] == 3
+        assert data["cached_active_flights_count"] == 1
+
+    async def test_cache_invalidate_evicts_entries_and_forces_upstream_refetch(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        fetcher_calls = 0
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            nonlocal fetcher_calls
+            fetcher_calls += 1
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        std_headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        admin_headers = {"Authorization": "Bearer admin_test_token_master"}
+
+        # Populate and hit cache
+        assert (await async_client.get("/api/v1/fleet/live", headers=std_headers)).status_code == 200
+        assert (await async_client.get("/api/v1/fleet/live", headers=std_headers)).status_code == 200
+        assert fetcher_calls == 1
+
+        # Invalidate with admin token
+        inv_resp = await async_client.post("/api/v1/cache/invalidate", headers=admin_headers)
+        assert inv_resp.status_code == 200
+        inv_body = inv_resp.json()
+        assert inv_body["success"] is True
+        assert inv_body["data"]["message"] == "Cache invalidated successfully."
+        assert inv_body["data"]["evicted_keys"] >= 1
+
+        # Next read must miss cache and re-poll upstream
+        next_resp = await async_client.get("/api/v1/fleet/live", headers=std_headers)
+        assert next_resp.status_code == 200
+        assert next_resp.json()["meta"]["cached"] is False
+        assert fetcher_calls == 2
