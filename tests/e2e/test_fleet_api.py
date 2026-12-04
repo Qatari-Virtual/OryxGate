@@ -617,3 +617,175 @@ class TestAircraftDetailEndpoint:
         assert body["success"] is False
         assert body["error"]["code"] == "NOT_FOUND"
         assert "A7-XYZ" in body["error"]["message"]
+
+
+class TestFleetEventsEndpoint:
+    """E2E tests for GET /api/v1/fleet/events (TASK-5.7)."""
+
+    async def test_requires_authentication(self, async_client: AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/fleet/events")
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_limit_validation_enforces_1_to_500(self, async_client: AsyncClient) -> None:
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        assert (await async_client.get("/api/v1/fleet/events?limit=0", headers=headers)).status_code == 422
+        assert (await async_client.get("/api/v1/fleet/events?limit=501", headers=headers)).status_code == 422
+
+    async def test_detects_transitions_and_supports_since_event_type_and_limit(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        clock_now = 100.0
+
+        def mock_clock() -> float:
+            return clock_now
+
+        # Snapshot 0 (baseline): A7-APA ON_GROUND, A7-APB IN_FLIGHT
+        t0 = datetime(2026, 11, 4, 15, 0, 0, tzinfo=UTC)
+        snap0 = LiveFleetSnapshot.from_aircraft(
+            [
+                LiveAircraftState(
+                    aircraft_id="ac-1",
+                    registration="A7-APA",
+                    state=AircraftState.ON_GROUND,
+                    is_on_ground=True,
+                ),
+                LiveAircraftState(
+                    aircraft_id="ac-2",
+                    registration="A7-APB",
+                    state=AircraftState.IN_FLIGHT,
+                    is_on_ground=False,
+                    is_actively_flying=True,
+                    multiplayer=MultiplayerMetadata(
+                        is_in_multiplayer=True,
+                        flight_id="flt-2",
+                        callsign="QTR202",
+                    ),
+                    pilot=PilotMetadata(user_id="p-2", username="PilotTwo"),
+                    telemetry=AircraftTelemetry(
+                        latitude=25.27,
+                        longitude=51.60,
+                        altitude=35000,
+                        ground_speed=450.0,
+                    ),
+                ),
+            ],
+            generated_at=t0,
+        )
+
+        # Snapshot 1: A7-APA TAKEOFF (ON_GROUND -> IN_FLIGHT), A7-APB STOPPED_TOD (IN_FLIGHT -> STOPPED)
+        t1 = datetime(2026, 11, 4, 15, 5, 0, tzinfo=UTC)
+        snap1 = LiveFleetSnapshot.from_aircraft(
+            [
+                LiveAircraftState(
+                    aircraft_id="ac-1",
+                    registration="A7-APA",
+                    state=AircraftState.IN_FLIGHT,
+                    is_on_ground=False,
+                    is_actively_flying=True,
+                    multiplayer=MultiplayerMetadata(
+                        is_in_multiplayer=True,
+                        flight_id="flt-1",
+                        callsign="QTR101",
+                    ),
+                    pilot=PilotMetadata(user_id="p-1", username="PilotOne"),
+                    telemetry=AircraftTelemetry(
+                        latitude=25.28,
+                        longitude=51.61,
+                        altitude=2200,
+                        ground_speed=170.0,
+                    ),
+                ),
+                LiveAircraftState(
+                    aircraft_id="ac-2",
+                    registration="A7-APB",
+                    state=AircraftState.STOPPED,
+                    is_on_ground=False,
+                    is_stopped=True,
+                    stopped_at_tod=True,
+                    pilot=PilotMetadata(user_id="p-2", username="PilotTwo"),
+                    telemetry=AircraftTelemetry(
+                        latitude=26.0,
+                        longitude=50.5,
+                        altitude=35000,
+                        ground_speed=0.0,
+                    ),
+                ),
+            ],
+            generated_at=t1,
+        )
+
+        # Snapshot 2: A7-APA LANDING (IN_FLIGHT -> ON_GROUND), A7-APB RESUMED (STOPPED -> IN_FLIGHT)
+        t2 = datetime(2026, 11, 4, 15, 10, 0, tzinfo=UTC)
+        snap2 = LiveFleetSnapshot.from_aircraft(
+            [
+                LiveAircraftState(
+                    aircraft_id="ac-1",
+                    registration="A7-APA",
+                    state=AircraftState.ON_GROUND,
+                    is_on_ground=True,
+                ),
+                LiveAircraftState(
+                    aircraft_id="ac-2",
+                    registration="A7-APB",
+                    state=AircraftState.IN_FLIGHT,
+                    is_on_ground=False,
+                    is_actively_flying=True,
+                ),
+            ],
+            generated_at=t2,
+        )
+
+        snapshots = iter([snap0, snap1, snap2])
+
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return next(snapshots)
+
+        test_app.dependency_overrides[get_fleet_clock] = lambda: mock_clock
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # Poll 3 cycles by advancing clock past TTL (20s)
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+        clock_now += 25.0
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+        clock_now += 25.0
+        assert (await async_client.get("/api/v1/fleet/live", headers=headers)).status_code == 200
+
+        # Query all events (newest-first)
+        all_resp = await async_client.get("/api/v1/fleet/events", headers=headers)
+        assert all_resp.status_code == 200
+        all_body = all_resp.json()
+        assert all_body["success"] is True
+        assert all_body["data"]["count"] == 4
+        events = all_body["data"]["events"]
+        # First two events must be at t2 (newest), next two at t1
+        assert events[0]["occurred_at"].startswith("2026-11-04T15:10:00")
+        assert events[1]["occurred_at"].startswith("2026-11-04T15:10:00")
+        assert {events[0]["event_type"], events[1]["event_type"]} == {"LANDING", "RESUMED"}
+        assert {events[2]["event_type"], events[3]["event_type"]} == {"TAKEOFF", "STOPPED_TOD"}
+
+        # Filter by event_type
+        takeoff_resp = await async_client.get(
+            "/api/v1/fleet/events?event_type=TAKEOFF", headers=headers
+        )
+        assert takeoff_resp.status_code == 200
+        assert takeoff_resp.json()["data"]["count"] == 1
+        assert takeoff_resp.json()["data"]["events"][0]["registration"] == "A7-APA"
+
+        # Filter by since (strictly after t1 -> only t2 events)
+        since_resp = await async_client.get(
+            "/api/v1/fleet/events?since=2026-11-04T15:05:00Z", headers=headers
+        )
+        assert since_resp.status_code == 200
+        assert since_resp.json()["data"]["count"] == 2
+
+        # Limit parameter
+        limited_resp = await async_client.get("/api/v1/fleet/events?limit=2", headers=headers)
+        assert limited_resp.status_code == 200
+        assert limited_resp.json()["data"]["count"] == 2
+        assert len(limited_resp.json()["data"]["events"]) == 2

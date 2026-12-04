@@ -26,7 +26,12 @@ from app.models.fleet import (
 )
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
-from app.services.fleet_fusion import LiveFleetService
+from app.services.fleet_fusion import (
+    FleetEvent,
+    FleetEventTracker,
+    FleetEventType,
+    LiveFleetService,
+)
 from app.services.token_manager import TokenManager
 from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
@@ -181,6 +186,42 @@ class AircraftDetailResponse(BaseModel):
     success: bool = Field(default=True, description="Request execution success flag")
     data: LiveAircraftState = Field(..., description="Consolidated state for a single aircraft")
     meta: ResponseMeta = Field(..., description="Response metadata and cache status")
+
+
+class FleetEventsData(BaseModel):
+    """Payload data for GET /api/v1/fleet/events."""
+
+    count: int = Field(..., ge=0, description="Number of returned events")
+    events: list[FleetEvent] = Field(
+        default_factory=list, description="Newest-first state-transition events"
+    )
+
+
+class FleetEventsResponse(BaseModel):
+    """Standard response envelope for GET /api/v1/fleet/events."""
+
+    success: bool = Field(default=True, description="Request execution success flag")
+    data: FleetEventsData = Field(..., description="Fleet events payload")
+    meta: ResponseMeta = Field(..., description="Response metadata")
+
+
+def _get_fleet_event_tracker(request: Request) -> FleetEventTracker:
+    tracker = getattr(request.app.state, "fleet_event_tracker", None)
+    if not isinstance(tracker, FleetEventTracker):
+        tracker = FleetEventTracker()
+        request.app.state.fleet_event_tracker = tracker
+    return tracker
+
+
+def _wrap_tracked_fetcher(request: Request, fleet_fetcher: FleetFetcher) -> FleetFetcher:
+    tracker = _get_fleet_event_tracker(request)
+
+    async def _tracked() -> LiveFleetSnapshot:
+        snapshot = await fleet_fetcher()
+        tracker.record_snapshot(snapshot)
+        return snapshot
+
+    return _tracked
 
 
 def get_fleet_clock() -> Callable[[], float]:
@@ -435,15 +476,16 @@ async def get_live_fleet(
                 request.app.state.last_fleet_force_refresh_at = now
 
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
-        fleet_fetcher,
+        tracked_fetcher,
         ttl=ttl,
         force_refresh=effective_force_refresh,
     )
     _get_fleet_warmer(request, clock).record_activity(
         cache=cache,
-        fetcher=fleet_fetcher,
+        fetcher=tracked_fetcher,
         ttl=ttl,
     )
 
@@ -484,14 +526,15 @@ async def get_stopped_fleet(
 ) -> StoppedFleetResponse:
     """Return stopped aircraft requiring pilot intervention from the live fleet snapshot."""
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
-        fleet_fetcher,
+        tracked_fetcher,
         ttl=ttl,
     )
     _get_fleet_warmer(request, clock).record_activity(
         cache=cache,
-        fetcher=fleet_fetcher,
+        fetcher=tracked_fetcher,
         ttl=ttl,
     )
 
@@ -541,9 +584,10 @@ async def get_aircraft_detail(
 ) -> AircraftDetailResponse:
     """Lookup a single organization aircraft by registration or UUID."""
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
-        fleet_fetcher,
+        tracked_fetcher,
         ttl=ttl,
     )
 
@@ -570,4 +614,39 @@ async def get_aircraft_detail(
         success=True,
         data=matched,
         meta=_build_meta(request, lookup),
+    )
+
+
+@router.get(
+    "/events",
+    response_model=FleetEventsResponse,
+    summary="Fleet State-Transition Events",
+    description="Return newest-first state-transition events detected across fleet polling cycles.",
+)
+async def get_fleet_events(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    since: Annotated[
+        datetime | None,
+        Query(description="ISO-8601 UTC timestamp; returns events strictly after this timestamp"),
+    ] = None,
+    event_type: Annotated[
+        FleetEventType | None,
+        Query(description="Filter by TAKEOFF, LANDING, STOPPED_TOD, or RESUMED"),
+    ] = None,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=500, description="Maximum number of events returned (1-500)"),
+    ] = 100,
+) -> FleetEventsResponse:
+    """Return recorded fleet state-transition events ordered newest-first."""
+    tracker = _get_fleet_event_tracker(request)
+    events = tracker.query(since=since, event_type=event_type, limit=limit)
+    return FleetEventsResponse(
+        success=True,
+        data=FleetEventsData(count=len(events), events=events),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
     )
