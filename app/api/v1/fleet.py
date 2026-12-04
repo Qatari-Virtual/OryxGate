@@ -1,6 +1,8 @@
 """Live fleet REST endpoints and snapshot caching guardrails (TASK-5.1 - TASK-5.3)."""
 
 import asyncio
+import contextlib
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -30,10 +32,92 @@ from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
 
 LIVE_SNAPSHOT_CACHE_KEY = "fleet:live:snapshot"
+logger = logging.getLogger("oryxgate.api.fleet")
 FORCE_REFRESH_DEBOUNCE_SECONDS = 15.0
 MIN_LIVE_FLIGHTS_TTL_SECONDS = 20.0
+WARMER_IDLE_TIMEOUT_SECONDS = 180.0
 
 FleetFetcher = Callable[[], Awaitable[LiveFleetSnapshot]]
+
+
+class FleetCacheWarmer:
+    """Traffic-gated background refresher that keeps the live snapshot warm while active."""
+
+    def __init__(
+        self,
+        *,
+        refresh_interval: float | None = None,
+        idle_timeout_seconds: float = WARMER_IDLE_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._refresh_interval = refresh_interval
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._clock = clock
+        self._last_activity: float = 0.0
+        self._cache: AsyncTTLCache | None = None
+        self._fetcher: FleetFetcher | None = None
+        self._ttl: float = MIN_LIVE_FLIGHTS_TTL_SECONDS
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """Return True if the background warmer task is currently active."""
+        return self._task is not None and not self._task.done()
+
+    def record_activity(
+        self,
+        *,
+        cache: AsyncTTLCache,
+        fetcher: FleetFetcher,
+        ttl: float,
+    ) -> None:
+        """Record a client request and ensure the background warmer is running."""
+        self._last_activity = self._clock()
+        self._cache = cache
+        self._fetcher = fetcher
+        self._ttl = ttl
+        if not self.is_running:
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            interval = (
+                self._refresh_interval
+                if self._refresh_interval is not None
+                else max(15.0, self._ttl - 2.0)
+            )
+            await asyncio.sleep(interval)
+            if (self._clock() - self._last_activity) > self._idle_timeout_seconds:
+                logger.info(
+                    "Fleet cache warmer stopping after %.0fs of inactivity",
+                    self._idle_timeout_seconds,
+                )
+                return
+            if self._fetcher is None or self._cache is None:
+                return
+            try:
+                snapshot = await self._fetcher()
+                self._cache.set(LIVE_SNAPSHOT_CACHE_KEY, snapshot, ttl=self._ttl)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background fleet cache refresh failed: %s", exc)
+
+    async def stop(self) -> None:
+        """Cancel and await the background warmer task if running."""
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        self._task = None
+
+
+def _get_fleet_warmer(request: Request, clock: Callable[[], float]) -> FleetCacheWarmer:
+    warmer: FleetCacheWarmer | None = getattr(request.app.state, "fleet_warmer", None)
+    if warmer is None:
+        warmer = FleetCacheWarmer(clock=clock)
+        request.app.state.fleet_warmer = warmer
+    return warmer
 
 router = APIRouter(prefix="/fleet", tags=["Fleet"])
 
@@ -125,10 +209,15 @@ def _get_force_refresh_lock(request: Request) -> asyncio.Lock:
 
 
 def get_fleet_fetcher(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
 ) -> FleetFetcher:
     """Build the default upstream live fleet fetcher using IFLiveClient and LiveFleetService."""
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
 
     async def _fetch_live_fleet() -> LiveFleetSnapshot:
         db = DatabaseManager(settings)
@@ -138,7 +227,13 @@ def get_fleet_fetcher(
             token_manager = TokenManager(
                 tokens_model,
                 client_id=settings.if_client_id,
+                client_secret=(
+                    settings.if_client_secret.get_secret_value()
+                    if settings.if_client_secret is not None
+                    else None
+                ),
                 auth_base_url=settings.if_auth_base_url,
+                cooldowns=cooldowns,
             )
             async with IFLiveClient(
                 token_manager,
@@ -164,29 +259,117 @@ def get_fleet_fetcher(
                 schedules_list: list[dict[str, Any]] = schedules_res.value
                 sessions_list: list[dict[str, Any]] = sessions_res.value
 
+                known_org_member_ids: set[str] | None = None
+                try:
+                    members_res = await cache.get_or_fetch(
+                        "upstream:v3:members",
+                        if_client.list_organization_members,
+                        ttl=max(300.0, float(settings.cache_ttl_roster)),
+                    )
+                    known_org_member_ids = {
+                        str(m["userId"])
+                        for m in members_res.value
+                        if isinstance(m, dict) and m.get("userId")
+                    }
+                except Exception as exc:
+                    logger.warning(
+                        "Unable to fetch organization members; proceeding without org member set: %s",
+                        exc,
+                    )
+
                 schedules_by_aircraft: dict[str, list[dict[str, Any]]] = {}
                 for sched in schedules_list:
                     ac_id = str(sched.get("aircraftId") or sched.get("aircraft_id") or "")
                     if ac_id:
                         schedules_by_aircraft.setdefault(ac_id, []).append(sched)
 
+                # Fetch multiplayer flights before per-aircraft /position calls so
+                # live flight matching is never starved by position burst rate limits.
                 candidate_flights: list[dict[str, Any]] = []
                 for session in sessions_list:
                     session_id = str(session.get("id") or session.get("sessionId") or "")
                     if not session_id:
                         continue
+                    session_name = session.get("name")
 
                     async def _fetch_session_flights(
                         sid: str = session_id,
                     ) -> list[dict[str, Any]]:
                         return await if_client.get_flights(sid)
 
-                    flights_res = await cache.get_or_fetch(
-                        f"upstream:v2:flights:{session_id}",
-                        _fetch_session_flights,
-                        ttl=max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights)),
-                    )
-                    candidate_flights.extend(flights_res.value)
+                    try:
+                        flights_res = await cache.get_or_fetch(
+                            f"upstream:v2:flights:{session_id}",
+                            _fetch_session_flights,
+                            ttl=max(
+                                MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights)
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch flights for session %s (%s): %s",
+                            session_id,
+                            session_name,
+                            exc,
+                        )
+                        continue
+                    for flt in flights_res.value:
+                        if session_name and "sessionName" not in flt and "session_name" not in flt:
+                            candidate_flights.append({**flt, "sessionName": session_name})
+                        else:
+                            candidate_flights.append(flt)
+
+                service = LiveFleetService()
+                matched_p0, claimed_p0 = service.run_pass_0(
+                    aircraft_list=aircraft_list,
+                    candidate_flights=candidate_flights,
+                )
+                matched_p1, _claimed_p1 = service.run_pass_1(
+                    aircraft_list=aircraft_list,
+                    candidate_flights=candidate_flights,
+                    schedules_by_aircraft=schedules_by_aircraft,
+                    known_org_member_ids=known_org_member_ids,
+                    already_matched_aircraft=matched_p0,
+                    claimed_v2_flight_ids=claimed_p0,
+                )
+
+                pos_semaphore = asyncio.Semaphore(4)
+
+                async def _fetch_position_for_aircraft(
+                    ac: dict[str, Any],
+                ) -> tuple[str, dict[str, Any] | None]:
+                    ac_id = str(ac.get("id") or ac.get("aircraft_id") or "")
+                    if not ac_id or ac_id in matched_p1:
+                        return ac_id, None
+                    vis = ac.get("visibility")
+                    if vis == 2 or str(vis).strip().upper() in ("2", "HANGARED"):
+                        return ac_id, None
+
+                    async def _get_pos(aid: str = ac_id) -> dict[str, Any]:
+                        async with pos_semaphore:
+                            return await if_client.get_aircraft_position(aid)
+
+                    try:
+                        pos_res = await cache.get_or_fetch(
+                            f"upstream:v3:position:{ac_id}",
+                            _get_pos,
+                            ttl=max(30.0, float(settings.cache_ttl_positions)),
+                        )
+                        return ac_id, pos_res.value
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch v3 position for aircraft %s: %s",
+                            ac_id,
+                            exc,
+                        )
+                        return ac_id, None
+
+                pos_results = await asyncio.gather(
+                    *(_fetch_position_for_aircraft(ac) for ac in aircraft_list)
+                )
+                v3_positions_by_aircraft: dict[str, dict[str, Any]] = {
+                    ac_id: pos for ac_id, pos in pos_results if ac_id and pos is not None
+                }
 
                 async def _cached_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
                     async def _fetch_route() -> list[dict[str, Any]]:
@@ -199,11 +382,12 @@ def get_fleet_fetcher(
                     )
                     return list(route_res.value)
 
-                service = LiveFleetService()
                 return await service.fuse_fleet(
                     aircraft_list=aircraft_list,
                     candidate_flights=candidate_flights,
                     schedules_by_aircraft=schedules_by_aircraft,
+                    known_org_member_ids=known_org_member_ids,
+                    v3_positions_by_aircraft=v3_positions_by_aircraft,
                     get_flight_route=_cached_route,
                 )
         finally:
@@ -257,6 +441,11 @@ async def get_live_fleet(
         ttl=ttl,
         force_refresh=effective_force_refresh,
     )
+    _get_fleet_warmer(request, clock).record_activity(
+        cache=cache,
+        fetcher=fleet_fetcher,
+        ttl=ttl,
+    )
 
     snapshot = lookup.value
     if status is not None:
@@ -290,6 +479,7 @@ async def get_stopped_fleet(
     _caller: Annotated[CallerContext, Depends(get_current_token)],
     settings: Annotated[Settings, Depends(get_settings)],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    clock: Annotated[Callable[[], float], Depends(get_fleet_clock)],
     fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
 ) -> StoppedFleetResponse:
     """Return stopped aircraft requiring pilot intervention from the live fleet snapshot."""
@@ -297,6 +487,11 @@ async def get_stopped_fleet(
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
         fleet_fetcher,
+        ttl=ttl,
+    )
+    _get_fleet_warmer(request, clock).record_activity(
+        cache=cache,
+        fetcher=fleet_fetcher,
         ttl=ttl,
     )
 

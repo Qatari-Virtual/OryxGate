@@ -520,3 +520,72 @@ async def test_concurrent_refresh_executes_only_once() -> None:
     assert results == ["concurrent_refreshed_token"] * 5
     assert route.call_count == 1
     assert model.update_token.await_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_refresh_includes_client_secret_when_configured() -> None:
+    """Confidential OAuth clients send client_secret in grant_type=refresh_token form body."""
+    record = _make_record(pilot_id=10, expires_delta=timedelta(seconds=5))
+    model = InMemoryTokenModel([record])
+    manager = TokenManager(
+        token_model=model,  # type: ignore[arg-type]
+        client_id="ifc_confidential",
+        client_secret="super_secret_value",
+    )
+
+    captured_body: dict[str, str] = {}
+
+    def capture_request(request: httpx.Request) -> httpx.Response:
+        from urllib.parse import parse_qs
+
+        parsed = parse_qs(request.content.decode())
+        captured_body.update({k: v[0] for k, v in parsed.items()})
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "new_conf_token",
+                "refresh_token": "new_conf_refresh",
+                "expires_in": 1800,
+                "scope": "openid profile offline_access",
+            },
+        )
+
+    respx.post(IF_TOKEN_URL).mock(side_effect=capture_request)
+
+    token = await manager.get_access_token(pilot_id=10)
+    assert token == "new_conf_token"
+    assert captured_body["client_id"] == "ifc_confidential"
+    assert captured_body["client_secret"] == "super_secret_value"
+    assert captured_body["grant_type"] == "refresh_token"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_get_next_token_rotates_round_robin() -> None:
+    """Concurrent get_next_token calls under asyncio.gather distribute across all valid admins."""
+    records = [
+        _make_record(pilot_id=1, expires_delta=timedelta(minutes=30)),
+        _make_record(pilot_id=422, expires_delta=timedelta(minutes=30)),
+        _make_record(pilot_id=967, expires_delta=timedelta(minutes=30)),
+    ]
+    model = InMemoryTokenModel(records)
+    manager = TokenManager(token_model=model)  # type: ignore[arg-type]
+
+    leases = await asyncio.gather(*(manager.get_next_token() for _ in range(6)))
+    assert [lease.pilot_id for lease in leases] == [1, 422, 967, 1, 422, 967]
+
+
+@pytest.mark.asyncio
+async def test_mark_rate_limited_skips_cooled_down_admin() -> None:
+    """Rate-limited pilot_id is skipped until its cooldown expires."""
+    records = [
+        _make_record(pilot_id=1, expires_delta=timedelta(minutes=30)),
+        _make_record(pilot_id=422, expires_delta=timedelta(minutes=30)),
+        _make_record(pilot_id=967, expires_delta=timedelta(minutes=30)),
+    ]
+    model = InMemoryTokenModel(records)
+    manager = TokenManager(token_model=model)  # type: ignore[arg-type]
+
+    manager.mark_rate_limited(1, 60.0)
+    leases = [await manager.get_next_token() for _ in range(4)]
+    assert [lease.pilot_id for lease in leases] == [422, 967, 422, 967]

@@ -1,5 +1,6 @@
 """Integration tests for Infinite Flight v3 Client (TASK-3.2)."""
 
+import asyncio
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -129,12 +130,28 @@ async def test_v3_methods_and_token_rotation(token_manager: TokenManager) -> Non
     assert schedules_route.calls[0].request.headers["Authorization"] == "Bearer tok_admin_1"
 
 
+def _single_token_manager() -> TokenManager:
+    future = datetime.now(UTC) + timedelta(minutes=30)
+    model = FakeTokenModel(
+        [
+            {
+                "pilot_id": 1,
+                "access_token": "tok-single-1",
+                "refresh_token": "ref-single-1",
+                "expires_at": future,
+                "scope": "openid",
+                "is_valid": True,
+            }
+        ]
+    )
+    return TokenManager(token_model=model)  # type: ignore[arg-type]
+
+
 @respx.mock
 async def test_429_parses_seconds_from_body_and_retries(
-    token_manager: TokenManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """429 response parses 'N seconds' from body, sleeps, and succeeds on retry."""
+    """429 response parses 'N seconds' from body, sleeps when no failover token exists, and retries."""
     sleep_calls: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
@@ -149,7 +166,7 @@ async def test_429_parses_seconds_from_body_and_retries(
         ]
     )
 
-    async with IFLiveClient(token_manager, organization_id=ORG_ID, jitter=False) as client:
+    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
         result = await client.list_organization_aircraft()
 
     assert result == [{"id": "ac-9"}]
@@ -159,10 +176,9 @@ async def test_429_parses_seconds_from_body_and_retries(
 
 @respx.mock
 async def test_429_parses_retry_after_header(
-    token_manager: TokenManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """429 response honors numeric Retry-After header when present."""
+    """429 response honors numeric Retry-After header when no failover token exists."""
     sleep_calls: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
@@ -177,7 +193,7 @@ async def test_429_parses_retry_after_header(
         ]
     )
 
-    async with IFLiveClient(token_manager, organization_id=ORG_ID, jitter=False) as client:
+    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
         pos = await client.get_aircraft_position("ac-1")
 
     assert pos == {"aircraftId": "ac-1"}
@@ -186,7 +202,6 @@ async def test_429_parses_retry_after_header(
 
 @respx.mock
 async def test_429_exhausts_max_3_retries_and_raises_rate_limit_error(
-    token_manager: TokenManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """429 exceeding max_retries=3 raises IFLiveRateLimitError after 4 total attempts."""
@@ -202,7 +217,7 @@ async def test_429_exhausts_max_3_retries_and_raises_rate_limit_error(
     )
 
     async with IFLiveClient(
-        token_manager,
+        _single_token_manager(),
         organization_id=ORG_ID,
         max_retries=3,
         jitter=False,
@@ -405,3 +420,202 @@ async def test_1500_flight_payload_deserializes_under_5ms(token_manager: TokenMa
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         assert len(decoded["result"]) == 1500
         assert elapsed_ms < 5.0
+
+
+@respx.mock
+async def test_list_organization_members(token_manager: TokenManager) -> None:
+    """list_organization_members fetches GET /live/organizations/{orgId}/members."""
+    respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/members").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "errorCode": 0,
+                "result": [
+                    {
+                        "userId": "u-1",
+                        "username": "CaptainAshley",
+                        "role": 2,
+                        "joinedAt": "2026-07-03T12:00:00Z",
+                        "activeLifts": 3,
+                    },
+                    {
+                        "userId": "u-2",
+                        "username": "LineCaptain",
+                        "role": 0,
+                        "joinedAt": "2026-08-14T09:30:00Z",
+                        "activeLifts": 0,
+                    },
+                ],
+            },
+        )
+    )
+
+    async with IFLiveClient(token_manager, organization_id=ORG_ID, jitter=False) as client:
+        members = await client.list_organization_members()
+
+    assert len(members) == 2
+    assert members[0]["userId"] == "u-1"
+    assert members[1]["userId"] == "u-2"
+
+
+@respx.mock
+async def test_list_organization_schedules_auto_paginates(token_manager: TokenManager) -> None:
+    """list_organization_schedules fetches all pages when page is omitted."""
+    route = respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/schedules").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "errorCode": 0,
+                    "result": {
+                        "items": [{"id": "sched-1", "aircraftId": "ac-1", "callsign": "QR1"}],
+                        "page": 1,
+                        "pageSize": 100,
+                        "totalCount": 2,
+                        "totalPages": 2,
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "errorCode": 0,
+                    "result": {
+                        "items": [{"id": "sched-2", "aircraftId": "ac-2", "callsign": "QR2"}],
+                        "page": 2,
+                        "pageSize": 100,
+                        "totalCount": 2,
+                        "totalPages": 2,
+                    },
+                },
+            ),
+        ]
+    )
+
+    async with IFLiveClient(token_manager, organization_id=ORG_ID, jitter=False) as client:
+        schedules = await client.list_organization_schedules()
+
+    assert route.call_count == 2
+    assert [s["id"] for s in schedules] == ["sched-1", "sched-2"]
+
+
+@respx.mock
+async def test_429_fails_over_to_second_admin_without_sleeping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When pilot 1 hits 429, IFLiveClient immediately fails over to pilot 422 without sleeping."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    now = datetime.now(UTC) + timedelta(minutes=30)
+    model = FakeTokenModel(
+        [
+            {
+                "pilot_id": 1,
+                "access_token": "tok-pilot-1",
+                "refresh_token": "ref-1",
+                "expires_at": now,
+                "scope": "openid",
+                "is_valid": True,
+            },
+            {
+                "pilot_id": 422,
+                "access_token": "tok-pilot-422",
+                "refresh_token": "ref-422",
+                "expires_at": now,
+                "scope": "openid",
+                "is_valid": True,
+            },
+        ]
+    )
+    multi_manager = TokenManager(token_model=model)  # type: ignore[arg-type]
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer tok-pilot-1":
+            return httpx.Response(429, text="Please retry after 52 seconds")
+        return httpx.Response(200, json={"errorCode": 0, "result": [{"id": "ac-1"}]})
+
+    route = respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(
+        side_effect=handle_request
+    )
+
+    async with IFLiveClient(multi_manager, organization_id=ORG_ID, jitter=False) as client:
+        aircraft = await client.list_organization_aircraft()
+
+    assert aircraft == [{"id": "ac-1"}]
+    assert route.call_count == 2
+    assert sleep_calls == []
+
+
+@respx.mock
+async def test_429_fails_fast_when_retry_after_exceeds_max_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When all tokens are rate-limited with a long Retry-After (>5s), fail fast without sleeping."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("app.upstream.if_v3_client.asyncio.sleep", fake_sleep)
+
+    respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(
+        return_value=httpx.Response(429, text="Please retry after 52 seconds")
+    )
+
+    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
+        with pytest.raises(IFLiveRateLimitError) as exc_info:
+            await client.list_organization_aircraft()
+
+    assert exc_info.value.retry_after == 52.0
+    assert sleep_calls == []
+
+
+@respx.mock
+async def test_403_api_key_forbidden_marks_token_invalid_and_fails_over() -> None:
+    """403 'API key is forbidden' marks that admin invalid and fails over to the next admin."""
+    now = datetime.now(UTC) + timedelta(minutes=30)
+    model = FakeTokenModel(
+        [
+            {
+                "pilot_id": 29,
+                "access_token": "tok-forbidden-29",
+                "refresh_token": "ref-29",
+                "expires_at": now,
+                "scope": "openid",
+                "is_valid": True,
+            },
+            {
+                "pilot_id": 422,
+                "access_token": "tok-valid-422",
+                "refresh_token": "ref-422",
+                "expires_at": now,
+                "scope": "openid",
+                "is_valid": True,
+            },
+        ]
+    )
+    manager = TokenManager(token_model=model)  # type: ignore[arg-type]
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer tok-forbidden-29":
+            return httpx.Response(
+                403,
+                json={
+                    "errorCode": 4,
+                    "result": "API key is forbidden. Please contact hello@infiniteflight.com",
+                },
+            )
+        return httpx.Response(200, json={"errorCode": 0, "result": [{"id": "ac-1"}]})
+
+    respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(side_effect=handle_request)
+
+    async with IFLiveClient(manager, organization_id=ORG_ID, jitter=False) as client:
+        aircraft = await client.list_organization_aircraft()
+
+    assert aircraft == [{"id": "ac-1"}]
+    assert any(pid == 29 for pid, _reason in model.invalidated)

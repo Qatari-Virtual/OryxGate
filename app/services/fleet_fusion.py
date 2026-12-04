@@ -121,26 +121,63 @@ def _is_pilot_eligible(
     return False
 
 
-def _is_flight_airborne(flight: Mapping[str, Any]) -> bool:
+def _is_flight_airborne(
+    flight: Mapping[str, Any],
+    v3_pos: Mapping[str, Any] | None = None,
+) -> bool:
     """Determine if a multiplayer candidate flight is airborne."""
     on_ground = _extract_bool(flight, "isOnGround", "is_on_ground")
     if on_ground is not None:
         return not on_ground
     speed = _extract_float(flight, "speed", "groundSpeed", "ground_speed") or 0.0
-    altitude = _extract_float(flight, "altitude") or 0.0
-    return speed >= 40.0 or altitude >= 500.0
-
-
-def _is_aircraft_airborne(aircraft: Mapping[str, Any]) -> bool | None:
-    """Determine if a v3 organization aircraft is airborne, on ground, or unknown."""
-    on_ground = _extract_bool(aircraft, "isOnGround", "is_on_ground")
-    if on_ground is not None:
-        return not on_ground
-    state = str(aircraft.get("state") or "").strip().upper()
-    if state in ("IN_FLIGHT", "2"):
-        return True
-    if state in ("ON_GROUND", "PARKED", "0", "1"):
+    if v3_pos is not None and _extract_bool(v3_pos, "isOnGround", "is_on_ground") is True and speed < 40.0:
         return False
+    altitude = _extract_float(flight, "altitude") or 0.0
+    return speed >= 40.0 or altitude >= 10000.0
+
+
+def _is_hangared(aircraft: Mapping[str, Any]) -> bool:
+    """Return True if a v3 organization aircraft has Hangared visibility (2)."""
+    vis = aircraft.get("visibility")
+    if isinstance(vis, int) and not isinstance(vis, bool):
+        return vis == 2
+    if isinstance(vis, str):
+        return vis.strip().upper() in ("2", "HANGARED")
+    return False
+
+
+def _is_aircraft_stopped(
+    aircraft: Mapping[str, Any],
+    v3_pos: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if v3 persistence explicitly reports AircraftPersistenceState.Stopped (4)."""
+    for source in (v3_pos, aircraft):
+        if source is None:
+            continue
+        state = str(source.get("state") or "").strip().upper()
+        if state in ("STOPPED", "4"):
+            return True
+    return False
+
+
+def _is_aircraft_airborne(
+    aircraft: Mapping[str, Any],
+    v3_pos: Mapping[str, Any] | None = None,
+) -> bool | None:
+    """Determine if a v3 organization aircraft is airborne, on ground, or unknown."""
+    if _is_hangared(aircraft):
+        return False
+    for source in (v3_pos, aircraft):
+        if source is None:
+            continue
+        state = str(source.get("state") or "").strip().upper()
+        if state in ("IN_FLIGHT", "STOPPED", "2", "4"):
+            return True
+        if state in ("ON_GROUND", "PARKED", "CANCELLED", "MAINTENANCE", "1", "3", "5"):
+            return False
+        on_ground = _extract_bool(source, "isOnGround", "is_on_ground")
+        if on_ground is not None:
+            return not on_ground
     return None
 
 
@@ -180,25 +217,62 @@ def _resolve_schedule_endpoints(
 class LiveFleetService:
     """Deterministic multi-pass v3/v2 fleet state fusion engine."""
 
+    def run_pass_0(
+        self,
+        aircraft_list: Sequence[Mapping[str, Any]],
+        candidate_flights: Sequence[Mapping[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """Pass 0: Direct persistent organization Aircraft.id == FlightEntry.flightId match."""
+        flights_by_id: dict[str, dict[str, Any]] = {}
+        for flight in candidate_flights:
+            fid = _extract_id(flight, "flightId", "id", "flight_id")
+            if fid and fid not in flights_by_id:
+                flights_by_id[fid] = dict(flight)
+
+        matched: dict[str, dict[str, Any]] = {}
+        claimed: set[str] = set()
+        for aircraft in aircraft_list:
+            if _is_hangared(aircraft):
+                continue
+            aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
+            if not aircraft_id:
+                continue
+            if aircraft_id in flights_by_id:
+                matched[aircraft_id] = flights_by_id[aircraft_id]
+                claimed.add(aircraft_id)
+
+        return matched, claimed
+
     def run_pass_1(
         self,
         aircraft_list: Sequence[Mapping[str, Any]],
         candidate_flights: Sequence[Mapping[str, Any]],
         schedules_by_aircraft: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         known_org_member_ids: set[str] | frozenset[str] | None = None,
+        already_matched_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
+        claimed_v2_flight_ids: set[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         """Pass 1: Associate aircraft to multiplayer flights via registration or schedule callsign.
 
         Each multiplayer flight ID is claimed at most once in ``claimed_v2_flight_ids``.
         """
         indexed_candidates = self._index_candidates(candidate_flights, require_tokens=True)
-        matched: dict[str, dict[str, Any]] = {}
-        claimed_v2_flight_ids: set[str] = set()
+        matched: dict[str, dict[str, Any]] = {
+            k: dict(v) for k, v in (already_matched_aircraft or {}).items()
+        }
+        claimed: set[str] = set(claimed_v2_flight_ids or set())
         schedules_map = schedules_by_aircraft or {}
+        all_aircraft_ids = {
+            ac_id
+            for ac in aircraft_list
+            if (ac_id := _extract_id(ac, "id", "aircraft_id"))
+        }
 
         for aircraft in aircraft_list:
+            if _is_hangared(aircraft):
+                continue
             aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
-            if not aircraft_id:
+            if not aircraft_id or aircraft_id in matched:
                 continue
 
             ac_schedules = schedules_map.get(aircraft_id, ())
@@ -211,10 +285,11 @@ class LiveFleetService:
                     clean_callsign_tokens(_extract_optional_str(sched, "callsign"))
                 )
 
+            reserved_other_ids = claimed | (all_aircraft_ids - {aircraft_id})
             claimed_flight = self._match_tokens(
                 target_tokens=reg_tokens,
                 candidates=indexed_candidates,
-                claimed_ids=claimed_v2_flight_ids,
+                claimed_ids=reserved_other_ids,
                 assigned_crew_ids=assigned_crew_ids,
                 known_org_member_ids=known_org_member_ids,
             )
@@ -222,16 +297,16 @@ class LiveFleetService:
                 claimed_flight = self._match_tokens(
                     target_tokens=schedule_tokens,
                     candidates=indexed_candidates,
-                    claimed_ids=claimed_v2_flight_ids,
+                    claimed_ids=reserved_other_ids,
                     assigned_crew_ids=assigned_crew_ids,
                     known_org_member_ids=known_org_member_ids,
                 )
 
             if claimed_flight is not None:
-                claimed_v2_flight_ids.add(claimed_flight.flight_id)
+                claimed.add(claimed_flight.flight_id)
                 matched[aircraft_id] = claimed_flight.raw
 
-        return matched, claimed_v2_flight_ids
+        return matched, claimed
 
     def run_pass_2(
         self,
@@ -242,6 +317,7 @@ class LiveFleetService:
         already_matched_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
         claimed_v2_flight_ids: set[str] | None = None,
         airport_coords: Mapping[str, tuple[float, float]] | None = None,
+        v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         """Pass 2: Heuristic scoring for unclaimed flights of known org pilots.
 
@@ -253,17 +329,27 @@ class LiveFleetService:
         }
         claimed: set[str] = set(claimed_v2_flight_ids or set())
         schedules_map = schedules_by_aircraft or {}
+        positions_map = v3_positions_by_aircraft or {}
 
-        unclaimed_aircraft: list[tuple[str, Mapping[str, Any], Sequence[Mapping[str, Any]], set[str]]] = []
+        unclaimed_aircraft: list[
+            tuple[str, Mapping[str, Any], Mapping[str, Any] | None, Sequence[Mapping[str, Any]], set[str]]
+        ] = []
         all_assigned_crew: set[str] = set()
+        all_aircraft_ids: set[str] = set()
         for aircraft in aircraft_list:
             aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
-            if not aircraft_id or aircraft_id in matched:
+            if not aircraft_id:
                 continue
+            all_aircraft_ids.add(aircraft_id)
+            if aircraft_id in matched or _is_hangared(aircraft):
+                continue
+            v3_pos = positions_map.get(aircraft_id)
             ac_schedules = schedules_map.get(aircraft_id, ())
             crew_ids = _collect_crew_ids(aircraft, ac_schedules)
+            if v3_pos is not None:
+                crew_ids.update(_collect_crew_ids(v3_pos, ()))
             all_assigned_crew.update(crew_ids)
-            unclaimed_aircraft.append((aircraft_id, aircraft, ac_schedules, crew_ids))
+            unclaimed_aircraft.append((aircraft_id, aircraft, v3_pos, ac_schedules, crew_ids))
 
         indexed_candidates = self._index_candidates(candidate_flights, require_tokens=False)
         scored_pairs: list[tuple[float, int, int, str, str, dict[str, Any]]] = []
@@ -274,12 +360,19 @@ class LiveFleetService:
             if not _is_pilot_eligible(candidate.pilot_id, all_assigned_crew, known_org_member_ids):
                 continue
 
-            for a_idx, (aircraft_id, aircraft, ac_schedules, crew_ids) in enumerate(
+            for a_idx, (aircraft_id, aircraft, v3_pos, ac_schedules, crew_ids) in enumerate(
                 unclaimed_aircraft
             ):
+                if candidate.flight_id in all_aircraft_ids and candidate.flight_id != aircraft_id:
+                    continue
+                if _is_aircraft_stopped(aircraft, v3_pos) and (
+                    candidate.pilot_id is None or candidate.pilot_id not in crew_ids
+                ):
+                    continue
                 score = self._score_candidate(
                     candidate=candidate,
                     aircraft=aircraft,
+                    v3_pos=v3_pos,
                     schedules=ac_schedules,
                     assigned_crew_ids=crew_ids,
                     airport_coords=airport_coords,
@@ -332,6 +425,7 @@ class LiveFleetService:
         schedules: Sequence[Mapping[str, Any]],
         assigned_crew_ids: set[str],
         airport_coords: Mapping[str, tuple[float, float]] | None,
+        v3_pos: Mapping[str, Any] | None = None,
     ) -> float:
         score = 0.0
         flight = candidate.raw
@@ -341,8 +435,9 @@ class LiveFleetService:
             score += SCORE_BASE_PILOT_MATCH
 
         # 2. Aircraft Model / Livery Match (+150 / -150)
+        # In IF v3: Aircraft.aircraftId is the aircraft/livery content UUID, matching FlightEntry.liveryId.
         flight_livery = _extract_optional_str(flight, "liveryId", "livery_content_id")
-        ac_livery = _extract_optional_str(aircraft, "liveryId", "livery_content_id")
+        ac_livery = _extract_optional_str(aircraft, "liveryId", "livery_content_id", "aircraftId")
         if flight_livery and ac_livery:
             score += (
                 SCORE_MODEL_LIVERY_MATCH
@@ -351,7 +446,7 @@ class LiveFleetService:
             )
         else:
             flight_model = _extract_optional_str(flight, "aircraftId", "aircraftTypeId")
-            ac_model = _extract_optional_str(aircraft, "aircraftId", "aircraftTypeId")
+            ac_model = _extract_optional_str(aircraft, "aircraftTypeId")
             if flight_model and ac_model:
                 score += (
                     SCORE_MODEL_LIVERY_MATCH
@@ -361,7 +456,7 @@ class LiveFleetService:
 
         # 3. Airborne / Ground Phase Match (+100 / -150)
         flight_airborne = _is_flight_airborne(flight)
-        ac_airborne = _is_aircraft_airborne(aircraft)
+        ac_airborne = _is_aircraft_airborne(aircraft, v3_pos=v3_pos)
         if ac_airborne is True and flight_airborne:
             score += SCORE_AIRBORNE_PHASE_MATCH
         elif ac_airborne is False and flight_airborne:
@@ -370,7 +465,7 @@ class LiveFleetService:
         # 4. Schedule In-Flight (+100) & Schedule Callsign Token (+200)
         if any(
             str(s.get("state") or s.get("status") or "").strip().upper()
-            in ("IN_FLIGHT", "INFLIGHT", "ACTIVE", "2")
+            in ("IN_FLIGHT", "INFLIGHT", "ACTIVE", "6")
             for s in schedules
         ):
             score += SCORE_SCHEDULE_IN_FLIGHT
@@ -453,13 +548,20 @@ class LiveFleetService:
         airborne_unclaimed = [
             ac
             for ac in unclaimed_aircraft
-            if _extract_id(ac, "id", "aircraft_id") and _is_aircraft_airborne(ac) is True
+            if (ac_id := _extract_id(ac, "id", "aircraft_id"))
+            and not _is_hangared(ac)
+            and (
+                _is_aircraft_stopped(ac, positions_map.get(ac_id))
+                or _is_aircraft_airborne(ac, v3_pos=positions_map.get(ac_id)) is True
+            )
         ]
 
         async def _evaluate(aircraft: Mapping[str, Any]) -> LiveAircraftState:
             aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
             registration = _extract_id(aircraft, "registration") or aircraft_id
-            livery_id = _extract_optional_str(aircraft, "liveryId", "livery_content_id")
+            livery_id = _extract_optional_str(
+                aircraft, "liveryId", "livery_content_id", "aircraftId"
+            )
             ac_schedules = schedules_map.get(aircraft_id, ())
             v3_pos = positions_map.get(aircraft_id) or aircraft
 
@@ -519,7 +621,8 @@ class LiveFleetService:
                 is_actively_flying=False,
                 telemetry=telemetry,
                 multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
-                pilot=_build_pilot_metadata(aircraft, ac_schedules),
+                pilot=_build_pilot_metadata(v3_pos, ac_schedules)
+                or _build_pilot_metadata(aircraft, ac_schedules),
                 active_schedule=_build_schedule_metadata(ac_schedules),
                 stopped_at_tod=stopped_at_tod,
                 stopped_since=stopped_since,
@@ -548,11 +651,17 @@ class LiveFleetService:
         schedules_map = schedules_by_aircraft or {}
         positions_map = v3_positions_by_aircraft or {}
 
+        matched_p0, claimed_p0 = self.run_pass_0(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+        )
         matched_p1, claimed = self.run_pass_1(
             aircraft_list=aircraft_list,
             candidate_flights=candidate_flights,
             schedules_by_aircraft=schedules_map,
             known_org_member_ids=known_org_member_ids,
+            already_matched_aircraft=matched_p0,
+            claimed_v2_flight_ids=claimed_p0,
         )
         matched, _claimed = self.run_pass_2(
             aircraft_list=aircraft_list,
@@ -562,6 +671,7 @@ class LiveFleetService:
             already_matched_aircraft=matched_p1,
             claimed_v2_flight_ids=claimed,
             airport_coords=airport_coords,
+            v3_positions_by_aircraft=positions_map,
         )
 
         unclaimed_aircraft = [
@@ -589,6 +699,7 @@ class LiveFleetService:
                     _build_active_state(
                         aircraft=aircraft,
                         flight=matched[aircraft_id],
+                        v3_pos=positions_map.get(aircraft_id),
                         schedules=schedules_map.get(aircraft_id, ()),
                     )
                 )
@@ -659,9 +770,11 @@ def _build_pilot_metadata(
     source: Mapping[str, Any],
     schedules: Sequence[Mapping[str, Any]] = (),
 ) -> PilotMetadata | None:
-    """Extract PilotMetadata from flight, aircraft, or schedule records."""
+    """Extract PilotMetadata from flight, aircraft, position, or schedule records."""
     user_id = _extract_optional_str(source, "userId", "pilotId", "lastPilotId", "user_id")
-    username = _extract_optional_str(source, "username", "pilotUsername", "pilot_username")
+    username = _extract_optional_str(
+        source, "username", "lastPilotUsername", "pilotUsername", "pilot_username"
+    )
     if user_id is None:
         for sched in schedules:
             if uid := _extract_optional_str(sched, "pilotId", "userId", "assignedPilotId"):
@@ -669,20 +782,42 @@ def _build_pilot_metadata(
                 if username is None:
                     username = _extract_optional_str(sched, "pilotUsername", "username")
                 break
+            raw_crew = sched.get("crew")
+            if isinstance(raw_crew, Iterable) and not isinstance(raw_crew, str | bytes):
+                for member in raw_crew:
+                    if isinstance(member, Mapping) and (
+                        uid := _extract_optional_str(member, "userId", "pilotId")
+                    ):
+                        user_id = uid
+                        if username is None:
+                            username = _extract_optional_str(member, "username", "pilotUsername")
+                        break
+            if user_id is not None:
+                break
     if user_id is None:
         return None
     return PilotMetadata(user_id=user_id, username=username)
 
 
+_INACTIVE_SCHEDULE_STATUSES = frozenset({"9", "11", "CANCELLED", "ARRIVED", "COMPLETED"})
+_ACTIVE_SCHEDULE_STATUSES = frozenset(
+    {"2", "3", "4", "6", "7", "8", "10", "BOARDING", "BOARDED", "TAXIINGTORUNWAY", "IN_FLIGHT", "INFLIGHT", "ACTIVE", "DIVERTED", "DELAYED", "TAXIINGTOPARKING"}
+)
+
+
 def _build_schedule_metadata(
     schedules: Sequence[Mapping[str, Any]],
 ) -> ScheduleMetadata | None:
-    """Extract primary ScheduleMetadata from an aircraft's schedules."""
+    """Extract primary ScheduleMetadata, preferring active schedules and skipping cancelled/arrived."""
+    fallback: ScheduleMetadata | None = None
     for sched in schedules:
         callsign = _extract_optional_str(sched, "callsign")
         if not callsign:
             continue
-        return ScheduleMetadata(
+        raw_status = str(sched.get("status") if sched.get("status") is not None else sched.get("state") or "").strip().upper()
+        if raw_status in _INACTIVE_SCHEDULE_STATUSES:
+            continue
+        meta = ScheduleMetadata(
             id=_extract_optional_str(sched, "id", "scheduleId"),
             callsign=callsign,
             origin_icao=_extract_optional_str(sched, "originIcao", "origin_icao", "origin"),
@@ -690,7 +825,11 @@ def _build_schedule_metadata(
                 sched, "destinationIcao", "destination_icao", "destination"
             ),
         )
-    return None
+        if raw_status in _ACTIVE_SCHEDULE_STATUSES:
+            return meta
+        if fallback is None:
+            fallback = meta
+    return fallback
 
 
 def _build_active_state(
@@ -698,17 +837,21 @@ def _build_active_state(
     aircraft: Mapping[str, Any],
     flight: Mapping[str, Any],
     schedules: Sequence[Mapping[str, Any]],
+    v3_pos: Mapping[str, Any] | None = None,
 ) -> LiveAircraftState:
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
+    is_airborne = _is_flight_airborne(flight, v3_pos=v3_pos)
     return LiveAircraftState(
         aircraft_id=aircraft_id,
         registration=registration,
-        livery_content_id=_extract_optional_str(aircraft, "liveryId", "livery_content_id"),
-        state=AircraftState.IN_FLIGHT,
-        is_on_ground=False,
+        livery_content_id=_extract_optional_str(
+            aircraft, "liveryId", "livery_content_id", "aircraftId"
+        ),
+        state=AircraftState.IN_FLIGHT if is_airborne else AircraftState.ON_GROUND,
+        is_on_ground=not is_airborne,
         is_stopped=False,
-        is_actively_flying=True,
+        is_actively_flying=is_airborne,
         telemetry=_extract_telemetry(flight, zero_motion=False),
         multiplayer=MultiplayerMetadata(
             is_in_multiplayer=True,
@@ -716,7 +859,9 @@ def _build_active_state(
             session_name=_extract_optional_str(flight, "sessionName", "session_name"),
             callsign=_extract_optional_str(flight, "callsign"),
         ),
-        pilot=_build_pilot_metadata(flight, schedules) or _build_pilot_metadata(aircraft),
+        pilot=_build_pilot_metadata(flight, schedules)
+        or (_build_pilot_metadata(v3_pos, schedules) if v3_pos is not None else None)
+        or _build_pilot_metadata(aircraft),
         active_schedule=_build_schedule_metadata(schedules),
     )
 
@@ -732,14 +877,17 @@ def _build_parked_state(
     return LiveAircraftState(
         aircraft_id=aircraft_id,
         registration=registration,
-        livery_content_id=_extract_optional_str(aircraft, "liveryId", "livery_content_id"),
+        livery_content_id=_extract_optional_str(
+            aircraft, "liveryId", "livery_content_id", "aircraftId"
+        ),
         state=AircraftState.ON_GROUND,
         is_on_ground=True,
         is_stopped=False,
         is_actively_flying=False,
         telemetry=_extract_telemetry(v3_pos, zero_motion=True),
         multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
-        pilot=_build_pilot_metadata(aircraft, schedules),
+        pilot=_build_pilot_metadata(v3_pos, schedules)
+        or _build_pilot_metadata(aircraft, schedules),
         active_schedule=_build_schedule_metadata(schedules),
     )
 

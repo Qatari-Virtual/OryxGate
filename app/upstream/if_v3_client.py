@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 from types import TracebackType
 from typing import Any
 
@@ -35,6 +36,7 @@ class IFLiveClient:
         max_retries: int = 3,
         base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 60.0,
+        max_retry_sleep_seconds: float = 5.0,
         jitter: bool = True,
     ) -> None:
         if max_retries < 0:
@@ -48,6 +50,7 @@ class IFLiveClient:
         self._max_retries = max_retries
         self._base_backoff_seconds = base_backoff_seconds
         self._max_backoff_seconds = max_backoff_seconds
+        self._max_retry_sleep_seconds = max_retry_sleep_seconds
         self._jitter = jitter
 
     async def __aenter__(self) -> "IFLiveClient":
@@ -174,6 +177,7 @@ class IFLiveClient:
                 "Authorization": f"Bearer {lease.access_token}",
                 "Accept": "application/json",
             }
+            req_start = time.perf_counter()
 
             try:
                 response = await client.request(
@@ -204,21 +208,52 @@ class IFLiveClient:
                     error_code="UPSTREAM_UNAVAILABLE",
                 ) from exc
 
-            if response.status_code == 401:
+            elapsed_ms = (time.perf_counter() - req_start) * 1000.0
+            logger.info(
+                "IF v3 %s %s -> %d (%.1fms, pilot_id=%s)",
+                method,
+                path,
+                response.status_code,
+                elapsed_ms,
+                lease.pilot_id,
+            )
+
+            if response.status_code == 401 or (
+                response.status_code == 403 and "API key is forbidden" in response.text
+            ):
+                logger.warning(
+                    "IF v3 auth/forbidden error %d on %s %s (pilot_id=%s); "
+                    "marking token invalid and failing over",
+                    response.status_code,
+                    method,
+                    path,
+                    lease.pilot_id,
+                )
                 await self._token_manager.mark_token_invalid(
                     lease.pilot_id,
-                    "HTTP 401 Unauthorized from Infinite Flight v3 API",
+                    f"HTTP {response.status_code} from Infinite Flight v3 API",
                 )
                 continue
 
             if response.status_code == 429:
                 parsed_wait = self._parse_retry_after_seconds(response)
                 delay = self._compute_backoff(retry_attempt, parsed_seconds=parsed_wait)
-                if retry_attempt < self._max_retries:
+                self._token_manager.mark_rate_limited(lease.pilot_id, delay)
+                if self._token_manager.has_available_token():
                     logger.warning(
-                        "IF v3 rate limited (429) on %s %s; sleeping %.2fs (attempt %d/%d)",
+                        "IF v3 rate limited (429) on %s %s (pilot_id=%s); "
+                        "failing over to next admin token",
                         method,
                         path,
+                        lease.pilot_id,
+                    )
+                    continue
+                if retry_attempt < self._max_retries and delay <= self._max_retry_sleep_seconds:
+                    logger.warning(
+                        "IF v3 rate limited (429) on %s %s (pilot_id=%s); sleeping %.2fs (attempt %d/%d)",
+                        method,
+                        path,
+                        lease.pilot_id,
                         delay,
                         retry_attempt + 1,
                         self._max_retries,
@@ -227,7 +262,7 @@ class IFLiveClient:
                     await asyncio.sleep(delay)
                     continue
                 raise IFLiveRateLimitError(
-                    f"Infinite Flight v3 rate limit exceeded after {self._max_retries} retries",
+                    f"Infinite Flight v3 rate limit exceeded (retry_after={delay:.2f}s)",
                     status_code=429,
                     error_code="RATE_LIMITED",
                     retry_after=delay,
@@ -255,6 +290,14 @@ class IFLiveClient:
                 )
 
             if response.status_code >= 400:
+                logger.warning(
+                    "IF v3 client error %d on %s %s (pilot_id=%s): %s",
+                    response.status_code,
+                    method,
+                    path,
+                    lease.pilot_id,
+                    response.text[:300],
+                )
                 raise IFLiveAPIError(
                     f"Infinite Flight v3 client error (HTTP {response.status_code})",
                     status_code=response.status_code,
@@ -284,6 +327,18 @@ class IFLiveClient:
         )
         return self._extract_list_payload(payload)
 
+    async def list_organization_members(
+        self,
+        organization_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch organization members from IF v3."""
+        org_id = organization_id or self._organization_id
+        payload = await self._request(
+            "GET",
+            f"/live/organizations/{org_id}/members",
+        )
+        return self._extract_list_payload(payload)
+
     async def get_aircraft_position(self, aircraft_id: str) -> dict[str, Any]:
         """Fetch persistent position and telemetry for a single aircraft from IF v3."""
         payload = await self._request("GET", f"/live/aircraft/{aircraft_id}/position")
@@ -296,19 +351,51 @@ class IFLiveClient:
         page: int | None = None,
         page_size: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Fetch organization schedules from IF v3."""
+        """Fetch organization schedules from IF v3, auto-paginating when page is omitted."""
         org_id = organization_id or self._organization_id
-        params: dict[str, Any] = {}
         if page is not None:
-            params["page"] = page
-        if page_size is not None:
-            params["pageSize"] = page_size
-        payload = await self._request(
+            params: dict[str, Any] = {"page": page}
+            if page_size is not None:
+                params["pageSize"] = page_size
+            payload = await self._request(
+                "GET",
+                f"/live/organizations/{org_id}/schedules",
+                params=params,
+            )
+            return self._extract_list_payload(payload)
+
+        effective_page_size = page_size if page_size is not None else 100
+        first_params: dict[str, Any] = {"page": 1, "pageSize": effective_page_size}
+        first_payload = await self._request(
             "GET",
             f"/live/organizations/{org_id}/schedules",
-            params=params or None,
+            params=first_params,
         )
-        return self._extract_list_payload(payload)
+        all_items = self._extract_list_payload(first_payload)
+        total_pages = 1
+        if isinstance(first_payload, dict) and isinstance(first_payload.get("result"), dict):
+            raw_total = first_payload["result"].get("totalPages")
+            if isinstance(raw_total, int) and raw_total > 1:
+                total_pages = raw_total
+
+        for next_page in range(2, total_pages + 1):
+            try:
+                next_payload = await self._request(
+                    "GET",
+                    f"/live/organizations/{org_id}/schedules",
+                    params={"page": next_page, "pageSize": effective_page_size},
+                )
+                all_items.extend(self._extract_list_payload(next_payload))
+            except IFLiveAPIError as exc:
+                logger.warning(
+                    "Stopping schedule pagination at page %d/%d due to upstream error: %s",
+                    next_page,
+                    total_pages,
+                    exc,
+                )
+                break
+
+        return all_items
 
     async def get_sessions(self) -> list[dict[str, Any]]:
         """Fetch active Infinite Flight multiplayer sessions from PublicApi v3."""
