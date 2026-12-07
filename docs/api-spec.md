@@ -346,13 +346,76 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 ### 3.3. Flights & Routes
 
 #### `GET /api/v1/flights/{flight_id}/route`
-Fetches the route breadcrumb trail for an active or recent flight.
-- **Auth Required:** Yes
-- **Caching:** 60 seconds TTL
+Fetches the chronological route breadcrumb trail for an active flight, filtering out Null Island `(0.0, 0.0)` coordinate artifacts.
+- **Auth Required:** Yes (`Authorization: Bearer <token>`)
+- **Query Parameters:**
+  - `session_id` (string, optional): Infinite Flight multiplayer session UUID. If omitted, OryxGate resolves the session containing `flight_id` from cached sessions/flights (`404` if not found).
+- **Caching:** Minimum **60 seconds** TTL (`CACHE_TTL_ROUTE`).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "flight_id": "348d1ba8-1e60-48ca-8278-42f019147de8",
+    "session_id": "89573c7f-d398-4281-bcc0-3e9b7f6b8492",
+    "count": 2,
+    "points": [
+      {
+        "latitude": 25.5299,
+        "longitude": -80.3370,
+        "altitude": 18429.9,
+        "track": 75.0,
+        "ground_speed": 194.7,
+        "date": "2021-01-06T16:20:27.3275657Z"
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-12-04T20:00:00Z",
+    "request_id": "req_abc123",
+    "cached": false,
+    "cache_age_seconds": 0.0
+  }
+}
+```
 
 #### `GET /api/v1/flights/{flight_id}/flightplan`
-Fetches the active filed flight plan (waypoints) for a flight.
-- **Auth Required:** Yes
+Fetches the active filed flight plan and waypoints for a flight, filtering out Null Island `(0.0, 0.0)` coordinate artifacts.
+- **Auth Required:** Yes (`Authorization: Bearer <token>`)
+- **Query Parameters:**
+  - `session_id` (string, optional): Infinite Flight multiplayer session UUID. If omitted, OryxGate resolves the session containing `flight_id` from cached sessions/flights (`404` if not found).
+- **Caching:** Minimum **60 seconds** TTL (`CACHE_TTL_ROUTE`).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "flight_id": "0b8cc273-d97d-4223-afac-907d09d8ca8b",
+    "session_id": "89573c7f-d398-4281-bcc0-3e9b7f6b8492",
+    "flight_plan_id": "4a57de08-a3b1-48ba-a081-adeff0a5b503",
+    "flight_plan_type": 1,
+    "last_update": "2021-01-06 15:35:04Z",
+    "waypoints": ["AMAHE", "ZESTY", "RW12R"],
+    "items": [
+      {
+        "name": "AMAHE",
+        "type": 0,
+        "identifier": null,
+        "altitude": -1,
+        "latitude": 26.9272,
+        "longitude": -77.4714,
+        "children": []
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-12-04T20:00:00Z",
+    "request_id": "req_abc124",
+    "cached": false,
+    "cache_age_seconds": 0.0
+  }
+}
+```
 
 ---
 
