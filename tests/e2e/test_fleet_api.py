@@ -619,6 +619,219 @@ class TestAircraftDetailEndpoint:
         assert "A7-XYZ" in body["error"]["message"]
 
 
+class TestFlightRouteAndPlanEndpoints:
+    """E2E tests for GET /api/v1/flights/{flight_id}/route and /flightplan (TASK-5.4)."""
+
+    async def test_route_and_flightplan_require_authentication(
+        self, async_client: AsyncClient
+    ) -> None:
+        r1 = await async_client.get("/api/v1/flights/flt-1/route")
+        assert r1.status_code == 401
+        assert r1.json()["error"]["code"] == "UNAUTHORIZED"
+
+        r2 = await async_client.get("/api/v1/flights/flt-1/flightplan")
+        assert r2.status_code == 401
+        assert r2.json()["error"]["code"] == "UNAUTHORIZED"
+
+    async def test_flight_route_filters_null_island_and_caches_60s(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from typing import Any
+
+        from app.api.v1.flights import get_flight_upstream_provider
+
+        route_calls = 0
+
+        class FakeProvider:
+            async def resolve_session_id(self, flight_id: str) -> str | None:
+                return "sess-expert" if flight_id == "flt-1" else None
+
+            async def get_route(self, session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                nonlocal route_calls
+                route_calls += 1
+                return [
+                    {
+                        "latitude": 0.0,
+                        "longitude": 0.0,
+                        "altitude": 0.0,
+                        "track": 0.0,
+                        "groundSpeed": 0.0,
+                        "date": "2026-12-04T19:00:00Z",
+                    },
+                    {
+                        "latitude": 0.0005,
+                        "longitude": -0.0005,
+                        "altitude": 100.0,
+                        "track": 90.0,
+                        "groundSpeed": 120.0,
+                        "date": "2026-12-04T19:01:00Z",
+                    },
+                    {
+                        "latitude": 25.5299,
+                        "longitude": 51.6081,
+                        "altitude": 18429.9,
+                        "track": 75.0,
+                        "groundSpeed": 194.7,
+                        "date": "2026-12-04T19:05:00Z",
+                    },
+                ]
+
+            async def get_flight_plan(self, session_id: str, flight_id: str) -> dict[str, Any]:
+                return {}
+
+        test_app.dependency_overrides[get_flight_upstream_provider] = lambda: FakeProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp1 = await async_client.get("/api/v1/flights/flt-1/route", headers=headers)
+        assert resp1.status_code == 200
+        body1 = resp1.json()
+        assert body1["success"] is True
+        assert body1["meta"]["cached"] is False
+        assert body1["data"]["flight_id"] == "flt-1"
+        assert body1["data"]["session_id"] == "sess-expert"
+        assert body1["data"]["count"] == 1
+        assert len(body1["data"]["points"]) == 1
+        assert body1["data"]["points"][0]["latitude"] == 25.5299
+        assert body1["data"]["points"][0]["ground_speed"] == 194.7
+        assert route_calls == 1
+
+        # Second call within 60s hits cache
+        resp2 = await async_client.get("/api/v1/flights/flt-1/route", headers=headers)
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is True
+        assert route_calls == 1
+
+    async def test_flight_plan_filters_null_island_and_caches_60s(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from typing import Any
+
+        from app.api.v1.flights import get_flight_upstream_provider
+
+        plan_calls = 0
+
+        class FakeProvider:
+            async def resolve_session_id(self, flight_id: str) -> str | None:
+                return "sess-expert"
+
+            async def get_route(self, session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                return []
+
+            async def get_flight_plan(self, session_id: str, flight_id: str) -> dict[str, Any]:
+                nonlocal plan_calls
+                plan_calls += 1
+                return {
+                    "flightPlanId": "fp-123",
+                    "flightId": flight_id,
+                    "flightPlanType": 1,
+                    "lastUpdate": "2026-12-04 19:00:00Z",
+                    "waypoints": ["OTHH", "NULL_LEAF", "L12R"],
+                    "flightPlanItems": [
+                        {
+                            "name": "OTHH",
+                            "type": 0,
+                            "identifier": "OTHH",
+                            "altitude": -1,
+                            "location": {"latitude": 25.2731, "longitude": 51.6081},
+                            "children": None,
+                        },
+                        {
+                            "name": "NULL_LEAF",
+                            "type": 0,
+                            "identifier": "NULL_LEAF",
+                            "altitude": -1,
+                            "location": {"latitude": 0.0, "longitude": 0.0},
+                            "children": None,
+                        },
+                        {
+                            "name": "L12R",
+                            "type": 2,
+                            "identifier": "L12R",
+                            "altitude": 0,
+                            "location": {"latitude": 0.0, "longitude": 0.0},
+                            "children": [
+                                {
+                                    "name": "ZESTY",
+                                    "type": 0,
+                                    "identifier": "ZESTY",
+                                    "altitude": 4000,
+                                    "location": {"latitude": 44.9719, "longitude": -93.4297},
+                                    "children": None,
+                                },
+                                {
+                                    "name": "BAD_CHILD",
+                                    "type": 0,
+                                    "identifier": "BAD_CHILD",
+                                    "altitude": -1,
+                                    "location": {"latitude": 0.0002, "longitude": -0.0002},
+                                    "children": None,
+                                },
+                            ],
+                        },
+                    ],
+                }
+
+        test_app.dependency_overrides[get_flight_upstream_provider] = lambda: FakeProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp1 = await async_client.get(
+            "/api/v1/flights/flt-1/flightplan?session_id=sess-expert", headers=headers
+        )
+        assert resp1.status_code == 200
+        body1 = resp1.json()
+        assert body1["success"] is True
+        assert body1["meta"]["cached"] is False
+        data = body1["data"]
+        assert data["flight_plan_id"] == "fp-123"
+        assert data["flight_plan_type"] == 1
+        assert len(data["items"]) == 2
+        assert data["items"][0]["name"] == "OTHH"
+        assert data["items"][1]["name"] == "L12R"
+        assert data["items"][1]["latitude"] is None
+        assert data["items"][1]["longitude"] is None
+        assert len(data["items"][1]["children"]) == 1
+        assert data["items"][1]["children"][0]["name"] == "ZESTY"
+        assert plan_calls == 1
+
+        # Second call hits cache
+        resp2 = await async_client.get(
+            "/api/v1/flights/flt-1/flightplan?session_id=sess-expert", headers=headers
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is True
+        assert plan_calls == 1
+
+    async def test_unknown_flight_id_returns_404(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from typing import Any
+
+        from app.api.v1.flights import get_flight_upstream_provider
+
+        class FakeProvider:
+            async def resolve_session_id(self, flight_id: str) -> str | None:
+                return None
+
+            async def get_route(self, session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                return []
+
+            async def get_flight_plan(self, session_id: str, flight_id: str) -> dict[str, Any]:
+                return {}
+
+        test_app.dependency_overrides[get_flight_upstream_provider] = lambda: FakeProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/flights/missing-flt/route", headers=headers)
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "NOT_FOUND"
+
+
 class TestCacheManagementEndpoints:
     """E2E tests for GET /api/v1/cache/stats and POST /api/v1/cache/invalidate (TASK-5.5)."""
 
