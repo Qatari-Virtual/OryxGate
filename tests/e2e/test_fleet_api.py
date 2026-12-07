@@ -830,3 +830,147 @@ class TestFlightRouteAndPlanEndpoints:
         resp = await async_client.get("/api/v1/flights/missing-flt/route", headers=headers)
         assert resp.status_code == 404
         assert resp.json()["error"]["code"] == "NOT_FOUND"
+
+
+class TestAircraftClaimAndReleaseEndpoints:
+    """E2E tests for POST /api/v1/fleet/aircraft/{registration_or_id}/claim and /release (TASK-5.8)."""
+
+    async def test_claim_and_release_require_auth_and_write_scope(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.core.security import CallerContext, get_current_token
+
+        r1 = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/claim",
+            json={"pilot_if_user_id": "pilot-1"},
+        )
+        assert r1.status_code == 401
+        assert r1.json()["error"]["code"] == "UNAUTHORIZED"
+
+        r2 = await async_client.post("/api/v1/fleet/aircraft/A7-APB/release", json={})
+        assert r2.status_code == 401
+        assert r2.json()["error"]["code"] == "UNAUTHORIZED"
+
+        test_app.dependency_overrides[get_current_token] = lambda: CallerContext(
+            token="readonly_token", scopes={"read"}
+        )
+        headers = {"Authorization": "Bearer readonly_token"}
+
+        r3 = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/claim",
+            headers=headers,
+            json={"pilot_if_user_id": "pilot-1"},
+        )
+        assert r3.status_code == 403
+        assert r3.json()["error"]["code"] == "FORBIDDEN"
+
+        r4 = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/release",
+            headers=headers,
+            json={},
+        )
+        assert r4.status_code == 403
+        assert r4.json()["error"]["code"] == "FORBIDDEN"
+
+    async def test_claim_and_release_flow_with_404_and_409_guards(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        assigned_calls: list[tuple[str, str]] = []
+        created_calls: list[tuple[str, str]] = []
+        removed_calls: list[tuple[str, str]] = []
+
+        class FakeClaimProvider:
+            async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None:
+                norm = registration_or_id.strip().replace("-", "").upper()
+                for ac in _sample_snapshot().aircraft:
+                    if (
+                        ac.aircraft_id.lower() == registration_or_id.strip().lower()
+                        or ac.registration.replace("-", "").upper() == norm
+                    ):
+                        return ac
+                return None
+
+            async def create_schedule(
+                self,
+                aircraft_id: str,
+                *,
+                callsign: str,
+                origin_icao: str,
+                destination_icao: str,
+            ) -> str:
+                created_calls.append((aircraft_id, callsign))
+                return "sched-new-001"
+
+            async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+                assigned_calls.append((schedule_id, pilot_if_user_id))
+
+            async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+                removed_calls.append((schedule_id, pilot_if_user_id))
+
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: FakeClaimProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # 404 on unknown aircraft
+        missing_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-XYZ/claim",
+            headers=headers,
+            json={"pilot_if_user_id": "pilot-1", "schedule_id": "sched-1"},
+        )
+        assert missing_resp.status_code == 404
+        assert missing_resp.json()["error"]["code"] == "NOT_FOUND"
+
+        # 409 on already-claimed / active aircraft (A7-APA has active_schedule + pilot)
+        conflict_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APA/claim",
+            headers=headers,
+            json={"pilot_if_user_id": "pilot-other", "schedule_id": "sched-2"},
+        )
+        assert conflict_resp.status_code == 409
+        assert conflict_resp.json()["error"]["code"] == "CONFLICT"
+
+        # 200 on claiming available aircraft A7-APB with ad-hoc schedule
+        claim_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/claim",
+            headers=headers,
+            json={
+                "pilot_if_user_id": "pilot-new",
+                "callsign": "QRV888",
+                "origin_icao": "OTHH",
+                "destination_icao": "EGLL",
+            },
+        )
+        assert claim_resp.status_code == 200
+        claim_data = claim_resp.json()["data"]
+        assert claim_data["aircraft_id"] == "a1111111-1111-1111-1111-111111111111"
+        assert claim_data["registration"] == "A7-APB"
+        assert claim_data["schedule_id"] == "sched-new-001"
+        assert claim_data["assigned_pilot_if_user_id"] == "pilot-new"
+        assert claim_data["status"] == "CLAIMED"
+        assert created_calls == [("a1111111-1111-1111-1111-111111111111", "QRV888")]
+        assert assigned_calls == [("sched-new-001", "pilot-new")]
+
+        # 200 on releasing A7-APA with explicit schedule_id + pilot_if_user_id
+        rel_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APA/release",
+            headers=headers,
+            json={
+                "pilot_if_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+                "schedule_id": "7df12345-0000-0000-0000-000000000001",
+                "reason": "Pilot released aircraft",
+            },
+        )
+        assert rel_resp.status_code == 200
+        rel_data = rel_resp.json()["data"]
+        assert rel_data["aircraft_id"] == "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b"
+        assert rel_data["registration"] == "A7-APA"
+        assert rel_data["released_schedule_id"] == "7df12345-0000-0000-0000-000000000001"
+        assert rel_data["status"] == "AVAILABLE"
+        assert removed_calls == [
+            ("7df12345-0000-0000-0000-000000000001", "2d65f573-0ceb-4139-bf8c-4ae039367468")
+        ]

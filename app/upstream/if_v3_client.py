@@ -439,3 +439,54 @@ class IFLiveClient:
             params=params or None,
         )
         return self._extract_list_payload(payload)
+
+    async def create_aircraft_schedule(
+        self,
+        aircraft_id: str,
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+        flight_type: int = 1,
+        is_timeless: bool = True,
+    ) -> dict[str, Any]:
+        """Create a new schedule for an organization aircraft via live:schedules.write."""
+        payload = await self._request(
+            "POST",
+            f"/live/aircraft/{aircraft_id}/schedules",
+            json_body={
+                "callsign": callsign,
+                "flightType": flight_type,
+                "originIcao": origin_icao,
+                "destinationIcao": destination_icao,
+                "isTimeless": is_timeless,
+            },
+        )
+        return self._extract_dict_payload(payload)
+
+    async def assign_schedule_crew(
+        self,
+        schedule_id: str,
+        user_id: str,
+        *,
+        role: int = 0,
+    ) -> dict[str, Any]:
+        """Assign or update an organization member on an IF v3 schedule."""
+        payload = await self._request(
+            "PUT",
+            f"/live/schedules/{schedule_id}/crew/{user_id}",
+            json_body={"role": role},
+        )
+        return self._extract_dict_payload(payload)
+
+    async def remove_schedule_crew(
+        self,
+        schedule_id: str,
+        user_id: str,
+    ) -> dict[str, Any]:
+        """Remove a crew assignment from an IF v3 schedule."""
+        payload = await self._request(
+            "DELETE",
+            f"/live/schedules/{schedule_id}/crew/{user_id}",
+        )
+        return self._extract_dict_payload(payload)

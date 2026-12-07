@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import status as http_status
@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache, CacheLookupResult
 from app.core.exceptions import current_iso_timestamp, get_request_id
-from app.core.security import CallerContext, get_current_token
+from app.core.security import CallerContext, get_current_token, require_scope
 from app.models.fleet import (
     AircraftState,
     AircraftTelemetry,
@@ -570,4 +570,325 @@ async def get_aircraft_detail(
         success=True,
         data=matched,
         meta=_build_meta(request, lookup),
+    )
+
+
+class ClaimAircraftRequest(BaseModel):
+    """Request body for POST /api/v1/fleet/aircraft/{registration_or_id}/claim."""
+
+    pilot_if_user_id: str = Field(..., min_length=1, description="Infinite Flight user UUID")
+    schedule_id: str | None = Field(default=None, description="Existing open schedule UUID")
+    callsign: str | None = Field(default=None, description="Callsign for ad-hoc schedule creation")
+    origin_icao: str | None = Field(default=None, description="Origin ICAO for ad-hoc schedule")
+    destination_icao: str | None = Field(
+        default=None, description="Destination ICAO for ad-hoc schedule"
+    )
+
+
+class ClaimAircraftData(BaseModel):
+    """Response data for POST /api/v1/fleet/aircraft/{registration_or_id}/claim."""
+
+    aircraft_id: str
+    registration: str
+    schedule_id: str
+    assigned_pilot_if_user_id: str
+    status: str = "CLAIMED"
+
+
+class ClaimAircraftResponse(BaseModel):
+    """Standard response envelope for claiming an aircraft."""
+
+    success: bool = True
+    data: ClaimAircraftData
+    meta: ResponseMeta
+
+
+class ReleaseAircraftRequest(BaseModel):
+    """Request body for POST /api/v1/fleet/aircraft/{registration_or_id}/release."""
+
+    pilot_if_user_id: str | None = Field(
+        default=None, description="Infinite Flight user UUID to unassign"
+    )
+    schedule_id: str | None = Field(default=None, description="Schedule UUID to release")
+    reason: str | None = Field(default=None, description="Optional release reason")
+
+
+class ReleaseAircraftData(BaseModel):
+    """Response data for POST /api/v1/fleet/aircraft/{registration_or_id}/release."""
+
+    aircraft_id: str
+    registration: str
+    released_schedule_id: str
+    status: str = "AVAILABLE"
+
+
+class ReleaseAircraftResponse(BaseModel):
+    """Standard response envelope for releasing an aircraft."""
+
+    success: bool = True
+    data: ReleaseAircraftData
+    meta: ResponseMeta
+
+
+class FleetClaimProvider(Protocol):
+    """Provider interface for resolving aircraft and updating IF v3 schedule crew."""
+
+    async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None: ...
+
+    async def create_schedule(
+        self,
+        aircraft_id: str,
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+    ) -> str: ...
+
+    async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None: ...
+
+    async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None: ...
+
+
+class _DefaultFleetClaimProvider:
+    """Default IFLiveClient-backed claim/release provider using rotating admin tokens."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        cache: AsyncTTLCache,
+        fleet_fetcher: FleetFetcher,
+        cooldowns: dict[int, float] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._cache = cache
+        self._fleet_fetcher = fleet_fetcher
+        self._cooldowns = cooldowns
+
+    async def _run_with_client(
+        self,
+        fn: Callable[[IFLiveClient], Awaitable[Any]],
+    ) -> Any:
+        db = DatabaseManager(self._settings)
+        await db.connect()
+        try:
+            tokens_model = IFLiveTokensModel(db)
+            token_manager = TokenManager(
+                tokens_model,
+                client_id=self._settings.if_client_id,
+                client_secret=(
+                    self._settings.if_client_secret.get_secret_value()
+                    if self._settings.if_client_secret is not None
+                    else None
+                ),
+                auth_base_url=self._settings.if_auth_base_url,
+                cooldowns=self._cooldowns,
+            )
+            async with IFLiveClient(
+                token_manager,
+                organization_id=self._settings.if_organization_id,
+            ) as if_client:
+                return await fn(if_client)
+        finally:
+            await db.close()
+
+    async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None:
+        ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(self._settings.cache_ttl_flights))
+        lookup = await self._cache.get_or_fetch(
+            LIVE_SNAPSHOT_CACHE_KEY,
+            self._fleet_fetcher,
+            ttl=ttl,
+        )
+        raw_query = registration_or_id.strip()
+        raw_query_lower = raw_query.lower()
+        norm_reg = _normalize_reg_lookup(raw_query)
+        return next(
+            (
+                ac
+                for ac in lookup.value.aircraft
+                if ac.aircraft_id.lower() == raw_query_lower
+                or _normalize_reg_lookup(ac.registration) == norm_reg
+            ),
+            None,
+        )
+
+    async def create_schedule(
+        self,
+        aircraft_id: str,
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+    ) -> str:
+        async def _op(if_client: IFLiveClient) -> str:
+            created = await if_client.create_aircraft_schedule(
+                aircraft_id,
+                callsign=callsign,
+                origin_icao=origin_icao,
+                destination_icao=destination_icao,
+            )
+            return str(created.get("id") or "")
+
+        result: str = await self._run_with_client(_op)
+        return result
+
+    async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+        async def _op(if_client: IFLiveClient) -> None:
+            await if_client.assign_schedule_crew(schedule_id, pilot_if_user_id)
+
+        await self._run_with_client(_op)
+
+    async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+        async def _op(if_client: IFLiveClient) -> None:
+            await if_client.remove_schedule_crew(schedule_id, pilot_if_user_id)
+
+        await self._run_with_client(_op)
+
+
+def get_fleet_claim_provider(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
+) -> FleetClaimProvider:
+    """FastAPI dependency returning the aircraft claim/release provider."""
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
+    return _DefaultFleetClaimProvider(
+        settings=settings,
+        cache=cache,
+        fleet_fetcher=fleet_fetcher,
+        cooldowns=cooldowns,
+    )
+
+
+@router.post(
+    "/aircraft/{registration_or_id}/claim",
+    response_model=ClaimAircraftResponse,
+    summary="Claim Organization Aircraft",
+    description="Assign crew to an existing or ad-hoc IF v3 schedule (requires write scope).",
+)
+async def claim_aircraft(
+    registration_or_id: str,
+    body: ClaimAircraftRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+) -> ClaimAircraftResponse:
+    """Claim an organization aircraft by assigning crew to an IF v3 schedule."""
+    aircraft = await provider.resolve_aircraft(registration_or_id)
+    if aircraft is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    is_already_claimed = (
+        aircraft.state in (AircraftState.IN_FLIGHT, AircraftState.STOPPED)
+        or (aircraft.active_schedule is not None and aircraft.pilot is not None)
+    )
+    if is_already_claimed:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Aircraft '{aircraft.registration}' is already claimed.",
+        )
+
+    schedule_id = body.schedule_id or (
+        aircraft.active_schedule.id if aircraft.active_schedule is not None else None
+    )
+    if not schedule_id:
+        if not (body.callsign and body.origin_icao and body.destination_icao):
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "callsign, origin_icao, and destination_icao are required when "
+                    "creating an ad-hoc schedule without schedule_id."
+                ),
+            )
+        schedule_id = await provider.create_schedule(
+            aircraft.aircraft_id,
+            callsign=body.callsign,
+            origin_icao=body.origin_icao,
+            destination_icao=body.destination_icao,
+        )
+
+    await provider.assign_crew(schedule_id, body.pilot_if_user_id)
+    cache.invalidate("upstream:v3:schedules")
+    cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+    return ClaimAircraftResponse(
+        success=True,
+        data=ClaimAircraftData(
+            aircraft_id=aircraft.aircraft_id,
+            registration=aircraft.registration,
+            schedule_id=schedule_id,
+            assigned_pilot_if_user_id=body.pilot_if_user_id,
+            status="CLAIMED",
+        ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
+    )
+
+
+@router.post(
+    "/aircraft/{registration_or_id}/release",
+    response_model=ReleaseAircraftResponse,
+    summary="Release Organization Aircraft",
+    description="Remove crew assignment from an IF v3 schedule (requires write scope).",
+)
+async def release_aircraft(
+    registration_or_id: str,
+    body: ReleaseAircraftRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+) -> ReleaseAircraftResponse:
+    """Release an active aircraft claim by removing the crew assignment from IF v3."""
+    aircraft = await provider.resolve_aircraft(registration_or_id)
+    if aircraft is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    schedule_id = body.schedule_id or (
+        aircraft.active_schedule.id if aircraft.active_schedule is not None else None
+    )
+    if not schedule_id:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Aircraft '{aircraft.registration}' has no active schedule to release.",
+        )
+
+    pilot_id = body.pilot_if_user_id or (
+        aircraft.pilot.user_id if aircraft.pilot is not None else None
+    )
+    if not pilot_id:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Aircraft '{aircraft.registration}' has no assigned pilot to release.",
+        )
+
+    await provider.remove_crew(schedule_id, pilot_id)
+    cache.invalidate("upstream:v3:schedules")
+    cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+    return ReleaseAircraftResponse(
+        success=True,
+        data=ReleaseAircraftData(
+            aircraft_id=aircraft.aircraft_id,
+            registration=aircraft.registration,
+            released_schedule_id=schedule_id,
+            status="AVAILABLE",
+        ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
     )
