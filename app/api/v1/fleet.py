@@ -626,6 +626,10 @@ async def get_aircraft_detail(
 async def get_fleet_events(
     request: Request,
     _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    clock: Annotated[Callable[[], float], Depends(get_fleet_clock)],
+    fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
     since: Annotated[
         datetime | None,
         Query(description="ISO-8601 UTC timestamp; returns events strictly after this timestamp"),
@@ -640,6 +644,13 @@ async def get_fleet_events(
     ] = 100,
 ) -> FleetEventsResponse:
     """Return recorded fleet state-transition events ordered newest-first."""
+    ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
+    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
+    _get_fleet_warmer(request, clock).record_activity(
+        cache=cache,
+        fetcher=tracked_fetcher,
+        ttl=ttl,
+    )
     tracker = _get_fleet_event_tracker(request)
     events = tracker.query(since=since, event_type=event_type, limit=limit)
     return FleetEventsResponse(

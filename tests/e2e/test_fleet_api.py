@@ -1002,3 +1002,22 @@ class TestFleetEventsEndpoint:
         assert limited_resp.status_code == 200
         assert limited_resp.json()["data"]["count"] == 2
         assert len(limited_resp.json()["data"]["events"]) == 2
+
+    async def test_events_endpoint_keeps_background_warmer_active(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        async def mock_fetcher() -> LiveFleetSnapshot:
+            return _sample_snapshot()
+
+        test_app.dependency_overrides[get_fleet_fetcher] = lambda: mock_fetcher
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/events", headers=headers)
+        assert resp.status_code == 200
+        warmer = getattr(test_app.state, "fleet_warmer", None)
+        assert warmer is not None
+        assert warmer.is_running is True
+        await warmer.stop()
+        assert warmer.is_running is False
