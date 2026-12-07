@@ -284,6 +284,10 @@ Returns recent state-transition and ACARS events detected across fusion polling 
   }
 }
 ```
+- **Discord Bot Usage (Cursor Polling):**
+  1. On bot startup, initialize `last_cursor` to the current UTC ISO-8601 timestamp (so historical startup events are skipped, or omit `since` to inspect recent events).
+  2. Every `30–60s`, poll `GET /api/v1/fleet/events?since={last_cursor}&limit=100` (polling `/fleet/events` automatically keeps the 180s background snapshot warmer alive).
+  3. Because events are returned newest-first and `since` filters strictly (`occurred_at > since`), iterate `reversed(data.events)` to post Discord notifications in chronological order (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`), then advance `last_cursor = data.events[0].occurred_at` when `data.count > 0`.
 
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`
 Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:schedules.write` via the rotating admin token pool).
