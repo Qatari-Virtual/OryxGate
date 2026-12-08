@@ -40,6 +40,7 @@ Infinite Flight v3 enforces per-user rate limits (5 req/min standard, **20 req/m
   - On success, it saves the updated access token, refresh token, and new expiration date back into `live_if_oauth_tokens`.
   - If the refresh token is revoked or invalid (`invalid_grant` / 401), `TokenManager` marks that admin's row `is_valid = False` with the failure reason, logs an alert that re-authorization is needed for that admin, and **automatically fails over to the next valid admin** in the pool. Only if **zero** valid tokens remain does it raise `IFLiveAuthError`.
 - **Decoupled Downstream:** Downstream consumers (Discord bot, WebApp) never touch IF OAuth tokens or need individual pilot OAuth sessions; they interact exclusively through OryxGate's API.
+- **Server-to-Server (`client_credentials`) Token for Public Data Endpoints:** When `IF_CLIENT_ID` and `IF_CLIENT_SECRET` are configured, `ServerTokenProvider` requests an S2S token from `/connect/token` (`grant_type=client_credentials`, no `scope` parameter) and caches it in memory (refreshing 60s before `expires_in` expiry). `IFLiveClient` routes Public Data endpoints (`/sessions`, `/sessions/{id}/flights`, `/route`, `/flightplan`, `/users/{id}/flights`) through this S2S token so they do not consume the 20 req/min quota of the rotating org-admin `TokenManager` pool (falling back to `TokenManager` if `IF_CLIENT_SECRET` is not configured). If `/connect/token` rejects `client_credentials` (e.g., `HTTP 400 unauthorized_client` while awaiting Infinite Flight S2S approval), `ServerTokenProvider` enters a 300-second cooldown to avoid spamming the auth endpoint, and `IFLiveClient` logs a warning and automatically falls back to the `TokenManager` pilot/admin OAuth pool. Org-scoped endpoints (`/live/organizations/*`, `/live/aircraft/*`) always use the org-admin `TokenManager` pool.
 
 #### `IFLiveTokensModel` Specification (`app/models/oauth.py`)
 Provides persistence and retrieval operations on the `live_if_oauth_tokens` MySQL table:
@@ -63,7 +64,7 @@ Provides persistence and retrieval operations on the `live_if_oauth_tokens` MySQ
 #### `TokenManager` Specification (`app/services/token_manager.py`)
 Manages the lifecycle, rotation, validity tracking, and automatic refresh of the signed-in org admin token pool for Infinite Flight v3:
 
-- **Constructor:** `TokenManager(token_model: IFLiveTokensModel, *, client_id: str | None = None, auth_base_url: str = "https://api.infiniteflight.com/auth/v2", refresh_buffer_seconds: int = 60, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
+- **Constructor:** `TokenManager(token_model: IFLiveTokensModel, *, client_id: str | None = None, client_secret: str | None = None, auth_base_url: str = "https://api.infiniteflight.com/auth/v2", refresh_buffer_seconds: int = 60, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
 - **Public Methods:**
   - `get_next_token() -> TokenLease`: Selects the next valid, non-pending admin token via round-robin rotation, refreshes if expiring within 60s, marks invalid & fails over to the next valid admin on `invalid_grant`/401, and returns `TokenLease(pilot_id, access_token)` (or raises `IFLiveAuthError` if no valid tokens remain).
   - `get_access_token(pilot_id: int | None = None) -> str`: If `pilot_id` is provided, returns/refreshes that specific admin's token; if `None`, delegates to `get_next_token().access_token`.
@@ -73,32 +74,54 @@ Manages the lifecycle, rotation, validity tracking, and automatic refresh of the
   Defined in `app/core/exceptions.py` (and re-exported by `app/services/token_manager.py`). Raised with a descriptive message (and optional `error_code`, `status_code`, `pilot_id`) when no valid admin tokens are available or a targeted `pilot_id` refresh fails. Raw token values are never logged or included in exception messages.
 
 
-### Rate Limit Handling (429)
+### Rate Limit Handling (429) & `IFLiveClient` (`app/upstream/if_v3_client.py`)
 Infinite Flight v3 returns a `429` status when throttled. The response body contains a wait interval string (e.g. `"Please retry after 5 seconds"`).
-- OryxGate parses the required wait duration using regex `(\d+)\s*second`.
-- It executes an asynchronous backoff (`asyncio.sleep(retry_seconds)`) and retries up to 3 times before raising `IFLiveRateLimitError`.
+- OryxGate parses the required wait duration from the `Retry-After` header or response body using regex `(\d+)\s*second` (falling back to exponential backoff `base_backoff * 2^attempt` + jitter).
+- When multiple valid admin tokens exist in `TokenManager`, `IFLiveClient` marks the rate-limited `pilot_id` on cooldown and **immediately fails over to the next available admin token without sleeping**. It only sleeps and retries when all valid admin tokens in the pool are on cooldown (up to 3 times before raising `IFLiveRateLimitError`).
+- On `401 Unauthorized`, `IFLiveClient` marks the leased admin token invalid via `TokenManager.mark_token_invalid(pilot_id, reason)` and fails over to the next valid admin token in the pool.
+- **Response Envelope & Serialization:** PublicApi v3 responses use `{ "errorCode": 0, "result": ... }`. `IFLiveClient` deserializes payloads with `orjson.loads` (`< 5ms` for 1,500+ flight payloads) and raises `IFLiveAPIError` if `errorCode != 0`.
+- **Live Organization Endpoints (User Token + Org Scopes):**
+  - `GET /live/organizations/{organization_id}/aircraft` (`list_organization_aircraft`, scope `live:aircraft.read`)
+  - `GET /live/organizations/{organization_id}/members` (`list_organization_members`, scope `live:members.read`)
+  - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`, scope `live:aircraft.read`)
+  - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`, scope `live:schedules.read`, paginated `Page` of `Schedule`, auto-paginates when `page` is omitted)
+- **Public Data Endpoints (User Token or Server-to-Server, No Scope Required):**
+  - `GET /sessions` (`get_sessions`)
+  - `GET /sessions/{session_id}/flights` (`get_flights`)
+  - `GET /sessions/{session_id}/flights/{flight_id}/route` (`get_flight_route`)
+  - `GET /sessions/{session_id}/flights/{flight_id}/flightplan` (`get_flight_plan`)
+  - `GET /users/{user_id}/flights` (`get_user_flights`)
+- **Error Hierarchy (`app/core/exceptions.py`):** `IFLiveAPIError` (base structured upstream error) and `IFLiveRateLimitError(IFLiveAPIError)`.
+
+#### PublicApi v3 Payload Contracts & Enums
+Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.com/llms/live-api-v3.txt`):
+- **`Aircraft` (`GET /live/organizations/{organizationId}/aircraft`):**
+  - `id` (uuid): Persistent organization aircraft ID (use as `{aircraftId}` in `/live/aircraft/{aircraftId}/position` and schedule endpoints).
+  - `aircraftId` (uuid): Infinite Flight aircraft or livery content identifier (matches `FlightEntry.liveryId` in multiplayer).
+  - `registration` (string), `status` (`0 Active, 1 Deleted`), `visibility` (`PersistentAircraftVisibility`: `0 Unknown, 1 Visible, 2 Hangared`), `isFleetActiveSlot` (bool).
+  - *Note:* Roster objects contain **no** live position, `isOnGround`, `state`, or pilot fields.
+- **`AircraftPosition` (`GET /live/aircraft/{aircraftId}/position`):**
+  - `id` (uuid), `state` (`AircraftPersistenceState`: `0 Unknown, 1 OnGround, 2 InFlight, 3 Cancelled, 4 Stopped, 5 Maintenance`), `isOnGround` (bool), `latitude`, `longitude`, `altitude`, `heading`, `speed`, `verticalSpeed`, `lastPilotId` (uuid?), `lastPilotUsername` (string?), `updatedAt` (UTC ISO 8601).
+  - *Caching & Throttling:* Per-aircraft position calls are cached for `>= 30s` (`CACHE_TTL_POSITIONS`), bounded by `asyncio.Semaphore(4)`, skipped for hangared aircraft (`visibility == 2`), and degrade gracefully to `None` on individual upstream failures.
+- **`OrganizationMember` (`GET /live/organizations/{organizationId}/members`):**
+  - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
+- **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
+  - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
+  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived` — note there is no `5`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
+- **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
+  - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
 
 ---
 
-## 2. Infinite Flight Live API v2
+## 2. Infinite Flight Live API v2 (Deprecated — Superseded by PublicApi v3)
 
-### Overview
-- **Base URL:** `https://api.infiniteflight.com/public/v2`
-- **Protocol:** HTTPS, JSON
-- **Serialization / Parser:** `orjson` for sub-3ms parsing of 1,500+ flight JSON arrays
-- **Authentication:** Query parameter `?apikey=<IF_API_KEY>`
-
-### Polling Endpoints & Caching Rules
-- `GET /sessions`:
-  Returns multiplayer sessions (Expert, Training, Casual). Cached for **600s** (10m).
-- `GET /flights/{sessionId}`:
-  Returns all active flights in the multiplayer session. Cached for **20s**.
-- `GET /flight/{flightId}/route`:
-  Returns chronological breadcrumb points (`[ { latitude, longitude, altitude, groundSpeed, track, date } ]`). Cached for **60s**.
-- `GET /sessions/{sessionId}/flights/{flightId}/flightplan`:
-  Returns filed flight plan waypoints.
-- `GET /users/{userId}/flights`:
-  Returns user flight history for resolving recent flight IDs.
+> [!NOTE]
+> Per Infinite Flight Developer Reference Guide `25.1.0`, Live API v2 (`?apikey=...`) is **deprecated** and new v2 API keys are no longer issued. All public data endpoints are now served through **PublicApi v3** (`https://api.infiniteflight.com/public/v3`) via `IFLiveClient` using OAuth2 Bearer tokens:
+> - `v2 /sessions` $\rightarrow$ `v3 /sessions`
+> - `v2 /flights/{sessionId}` $\rightarrow$ `v3 /sessions/{sessionId}/flights`
+> - `v2 /flight/{flightId}/route` $\rightarrow$ `v3 /sessions/{sessionId}/flights/{flightId}/route`
+> - `v2 /sessions/{sessionId}/flights/{flightId}/flightplan` $\rightarrow$ `v3 /sessions/{sessionId}/flights/{flightId}/flightplan`
+> - `v2 /users/{userId}/flights` $\rightarrow$ `v3 /users/{userId}/flights`
 
 ---
 
@@ -125,6 +148,13 @@ Submits a pilot report for verification and hour logging.
 
 #### `GET /aircraft`
 Returns the active aircraft catalog for the virtual airline, mapping human-readable names and ICAO types to numeric database IDs.
+
+#### `CrewCenterAPIManager` Specification (`app/upstream/crew_center.py`)
+- **Constructor:** `CrewCenterAPIManager(base_url: str, api_key: str | SecretStr, *, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
+- **Methods:**
+  - `submit_pirep(*, pilot_id: int, flight_num: str, departure: str, arrival: str, flight_time: str, date: str, aircraft_id: int, fuel_used: float, multiplier: str | None = None) -> dict[str, Any]`: Sends form-encoded `POST /pireps?apikey=<CC_API_KEY>` and returns `{"status": int, "pirep_id": int | None, "message": str}`.
+  - `fetch_all_aircraft() -> dict[str, int]`: Sends `GET /aircraft?apikey=<CC_API_KEY>` and normalizes ICAO codes and aircraft names to numeric database IDs.
+- **Error Handling (`CrewCenterAPIError`):** Defined in `app/core/exceptions.py` (and re-exported by `app/upstream/crew_center.py`). Raised on HTTP timeouts (`504`), network errors (`502`), non-2xx HTTP statuses, invalid JSON, or PHP error envelopes (`success: false`, non-zero `status`, or non-empty `error`), without ever exposing `CC_API_KEY` in logs or exception messages.
 
 ---
 

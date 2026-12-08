@@ -30,6 +30,42 @@ class IFLiveAuthError(Exception):
         self.status_code = status_code
         self.pilot_id = pilot_id
 
+
+class IFLiveAPIError(Exception):
+    """Raised when Infinite Flight Live API v3 returns an upstream error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class IFLiveRateLimitError(IFLiveAPIError):
+    """Raised when Infinite Flight Live API v3 rate limits persist after retries."""
+
+
+class CrewCenterAPIError(Exception):
+    """Raised when the Crew Center PHP API returns an error or is unreachable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+
 HTTP_422: int = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 _STATUS_CODE_TO_ERROR_CODE: dict[int, str] = {
@@ -171,8 +207,78 @@ async def unhandled_exception_handler(
     )
 
 
+def _build_upstream_error_response(
+    *,
+    request: Request,
+    status_code: int,
+    code: str,
+    message: str,
+    extra_headers: dict[str, str] | None = None,
+) -> ORJSONResponse:
+    request_id = get_request_id(request)
+    headers = {"X-Request-ID": request_id}
+    if extra_headers:
+        headers.update(extra_headers)
+    content = build_error_envelope(
+        code=code,
+        message=message,
+        detail=None,
+        request_id=request_id,
+    )
+    return ORJSONResponse(status_code=status_code, content=content, headers=headers)
+
+
+async def if_live_rate_limit_handler(
+    request: Request,
+    exc: IFLiveRateLimitError,
+) -> ORJSONResponse:
+    """Return structured 429 JSON error when all upstream IF tokens are rate-limited."""
+    extra = {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+    return _build_upstream_error_response(
+        request=request,
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        code=exc.error_code or "UPSTREAM_RATE_LIMITED",
+        message=str(exc),
+        extra_headers=extra,
+    )
+
+
+async def if_live_api_error_handler(
+    request: Request,
+    exc: IFLiveAPIError,
+) -> ORJSONResponse:
+    """Return structured 502/503 JSON error when upstream IF API fails."""
+    status_code = (
+        status.HTTP_503_SERVICE_UNAVAILABLE
+        if exc.status_code in (503, 504)
+        else status.HTTP_502_BAD_GATEWAY
+    )
+    return _build_upstream_error_response(
+        request=request,
+        status_code=status_code,
+        code=exc.error_code or "UPSTREAM_ERROR",
+        message=str(exc),
+    )
+
+
+async def if_live_auth_error_handler(
+    request: Request,
+    exc: IFLiveAuthError,
+) -> ORJSONResponse:
+    """Return structured 503 JSON error when no valid IF admin tokens are available."""
+    return _build_upstream_error_response(
+        request=request,
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        code=exc.error_code or "UPSTREAM_AUTH_UNAVAILABLE",
+        message=str(exc),
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register all global exception handlers onto the FastAPI application instance."""
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(IFLiveRateLimitError, if_live_rate_limit_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(IFLiveAPIError, if_live_api_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(IFLiveAuthError, if_live_auth_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)

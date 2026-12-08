@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,7 +17,7 @@ logger = logging.getLogger("oryxgate.services.token_manager")
 
 DEFAULT_IF_AUTH_BASE_URL = "https://api.infiniteflight.com/auth/v2"
 
-__all__ = ["IFLiveAuthError", "TokenLease", "TokenManager"]
+__all__ = ["IFLiveAuthError", "ServerTokenProvider", "TokenLease", "TokenManager"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,19 +36,43 @@ class TokenManager:
         token_model: IFLiveTokensModel,
         *,
         client_id: str | None = None,
+        client_secret: str | None = None,
         auth_base_url: str = DEFAULT_IF_AUTH_BASE_URL,
         refresh_buffer_seconds: int = 60,
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = 15.0,
+        cooldowns: dict[int, float] | None = None,
     ) -> None:
         self._token_model = token_model
         self._client_id = client_id
+        self._client_secret = client_secret
         self._auth_base_url = auth_base_url.rstrip("/")
         self._refresh_buffer_seconds = refresh_buffer_seconds
         self._http_client = http_client
         self._request_timeout = request_timeout
         self._locks: dict[int, asyncio.Lock] = {}
+        self._rotation_lock = asyncio.Lock()
         self._rotation_cursor: int | None = None
+        self._cooldowns: dict[int, float] = cooldowns if cooldowns is not None else {}
+        self._last_valid_pilot_ids: list[int] = []
+
+    def _prune_expired_cooldowns(self) -> None:
+        now = time.monotonic()
+        expired = [pid for pid, until in self._cooldowns.items() if until <= now]
+        for pid in expired:
+            del self._cooldowns[pid]
+
+    def mark_rate_limited(self, pilot_id: int, retry_after_seconds: float) -> None:
+        """Place a pilot_id on temporary rate-limit cooldown."""
+        until = time.monotonic() + max(0.0, retry_after_seconds)
+        existing = self._cooldowns.get(pilot_id, 0.0)
+        if until > existing:
+            self._cooldowns[pilot_id] = until
+
+    def has_available_token(self) -> bool:
+        """Return True if at least one recently-seen valid admin is not on rate-limit cooldown."""
+        self._prune_expired_cooldowns()
+        return any(pid not in self._cooldowns for pid in self._last_valid_pilot_ids)
 
     def _get_lock(self, pilot_id: int) -> asyncio.Lock:
         """Return or create the asyncio.Lock for a given pilot_id."""
@@ -58,47 +84,54 @@ class TokenManager:
 
     async def get_next_token(self) -> TokenLease:
         """Select the next valid admin token via round-robin, refreshing and failing over as needed."""
-        raw_rows = await self._token_model.get_valid_tokens()
-        candidates = sorted(
-            (
-                record
-                for row in raw_rows
-                if (record := OAuthTokenRecord.model_validate(row)).is_valid
-                and not record.is_pending
-            ),
-            key=lambda r: r.pilot_id,
-        )
-
-        if not candidates:
-            raise IFLiveAuthError(
-                "No valid Infinite Flight OAuth tokens available in pool. "
-                "At least one organization admin must sign in."
+        async with self._rotation_lock:
+            raw_rows = await self._token_model.get_valid_tokens()
+            candidates = sorted(
+                (
+                    record
+                    for row in raw_rows
+                    if (record := OAuthTokenRecord.model_validate(row)).is_valid
+                    and not record.is_pending
+                ),
+                key=lambda r: r.pilot_id,
             )
 
-        ordered = self._order_from_cursor(candidates)
-        last_error: IFLiveAuthError | None = None
-
-        for candidate in ordered:
-            try:
-                access_token = await self._ensure_fresh_token(candidate.pilot_id)
-            except IFLiveAuthError as exc:
-                last_error = exc
-                logger.warning(
-                    "Skipping pilot_id=%s during token rotation: %s",
-                    candidate.pilot_id,
-                    exc,
+            if not candidates:
+                raise IFLiveAuthError(
+                    "No valid Infinite Flight OAuth tokens available in pool. "
+                    "At least one organization admin must sign in."
                 )
-                continue
 
-            self._rotation_cursor = candidate.pilot_id
-            return TokenLease(pilot_id=candidate.pilot_id, access_token=access_token)
+            self._last_valid_pilot_ids = [c.pilot_id for c in candidates]
+            self._prune_expired_cooldowns()
+            ordered = self._order_from_cursor(candidates)
+            non_cooled = [c for c in ordered if c.pilot_id not in self._cooldowns]
+            prioritized = non_cooled if non_cooled else sorted(
+                ordered, key=lambda c: self._cooldowns.get(c.pilot_id, 0.0)
+            )
+            last_error: IFLiveAuthError | None = None
 
-        raise IFLiveAuthError(
-            f"No valid Infinite Flight OAuth tokens available after checking "
-            f"{len(ordered)} admin(s). Last error: {last_error}",
-            error_code=last_error.error_code if last_error else None,
-            status_code=last_error.status_code if last_error else None,
-        )
+            for candidate in prioritized:
+                try:
+                    access_token = await self._ensure_fresh_token(candidate.pilot_id)
+                except IFLiveAuthError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Skipping pilot_id=%s during token rotation: %s",
+                        candidate.pilot_id,
+                        exc,
+                    )
+                    continue
+
+                self._rotation_cursor = candidate.pilot_id
+                return TokenLease(pilot_id=candidate.pilot_id, access_token=access_token)
+
+            raise IFLiveAuthError(
+                f"No valid Infinite Flight OAuth tokens available after checking "
+                f"{len(ordered)} admin(s). Last error: {last_error}",
+                error_code=last_error.error_code if last_error else None,
+                status_code=last_error.status_code if last_error else None,
+            )
 
     def _order_from_cursor(self, candidates: list[OAuthTokenRecord]) -> list[OAuthTokenRecord]:
         """Order sorted candidates starting immediately after the last-used pilot_id."""
@@ -227,6 +260,8 @@ class TokenManager:
         }
         if self._client_id:
             form_data["client_id"] = self._client_id
+        if self._client_secret:
+            form_data["client_secret"] = self._client_secret
 
         try:
             if self._http_client is not None:
@@ -343,3 +378,104 @@ class TokenManager:
             status_code=response.status_code,
             pilot_id=pilot_id,
         )
+
+
+class ServerTokenProvider:
+    """Caches and refreshes an IF Auth v2 client_credentials token for public data routes."""
+
+    def __init__(
+        self,
+        *,
+        client_id: str,
+        client_secret: str,
+        auth_base_url: str = DEFAULT_IF_AUTH_BASE_URL,
+        refresh_buffer_seconds: int = 60,
+        failure_cooldown_seconds: float = 300.0,
+        http_client: httpx.AsyncClient | None = None,
+        request_timeout: float = 15.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._auth_base_url = auth_base_url.rstrip("/")
+        self._refresh_buffer_seconds = refresh_buffer_seconds
+        self._failure_cooldown_seconds = failure_cooldown_seconds
+        self._http_client = http_client
+        self._request_timeout = request_timeout
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._access_token: str | None = None
+        self._expires_at: float = 0.0
+        self._disabled_until: float = 0.0
+
+    def invalidate(self) -> None:
+        """Clear the cached server token so the next get_token() fetches a new one."""
+        self._access_token = None
+        self._expires_at = 0.0
+
+    async def get_token(self, *, force_refresh: bool = False) -> str:
+        """Return a cached client_credentials access token, refreshing before expiry."""
+        async with self._lock:
+            now = self._clock()
+            if (
+                not force_refresh
+                and self._access_token is not None
+                and now < (self._expires_at - self._refresh_buffer_seconds)
+            ):
+                return self._access_token
+            if not force_refresh and now < self._disabled_until:
+                raise IFLiveAuthError(
+                    "Infinite Flight client_credentials token is in cooldown after rejection",
+                    error_code="IF_CLIENT_CREDENTIALS_COOLDOWN",
+                    status_code=400,
+                )
+
+            token_url = f"{self._auth_base_url}/connect/token"
+            form_data = {
+                "grant_type": "client_credentials",
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+            }
+
+            try:
+                if self._http_client is not None:
+                    response = await self._http_client.post(
+                        token_url,
+                        data=form_data,
+                        timeout=self._request_timeout,
+                    )
+                else:
+                    async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+                        response = await client.post(token_url, data=form_data)
+            except httpx.RequestError as exc:
+                raise IFLiveAuthError(
+                    f"Network error requesting Infinite Flight client_credentials token: {exc}",
+                    error_code="IF_AUTH_UNREACHABLE",
+                    status_code=503,
+                ) from exc
+
+            if response.status_code != 200:
+                if response.status_code in (400, 401):
+                    self._disabled_until = self._clock() + self._failure_cooldown_seconds
+                detail = response.text[:200]
+                raise IFLiveAuthError(
+                    f"Infinite Flight client_credentials token request failed "
+                    f"(HTTP {response.status_code}): {detail}",
+                    error_code="IF_CLIENT_CREDENTIALS_FAILED",
+                    status_code=response.status_code,
+                )
+
+            payload = response.json()
+            access_token = payload.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise IFLiveAuthError(
+                    "Infinite Flight client_credentials response missing access_token",
+                    error_code="IF_CLIENT_CREDENTIALS_INVALID",
+                    status_code=502,
+                )
+
+            expires_in = float(payload.get("expires_in") or 1800)
+            self._access_token = access_token
+            self._expires_at = self._clock() + max(0.0, expires_in)
+            self._disabled_until = 0.0
+            return access_token

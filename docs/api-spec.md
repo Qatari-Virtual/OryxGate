@@ -102,7 +102,7 @@ Checks the service health and upstream connectivity status.
 ```
 
 #### `GET /api/v1/cache/stats`
-Returns cache metrics, hit rates, and upstream API call counts.
+Returns cache metrics, hit rates, cached fleet counts, and upstream API call counts.
 - **Auth Required:** Yes
 - **Response (200 OK):**
 ```json
@@ -111,7 +111,11 @@ Returns cache metrics, hit rates, and upstream API call counts.
   "data": {
     "refetch_count": 142,
     "cache_hits": 9820,
+    "cache_misses": 142,
+    "stale_hits": 0,
     "hit_ratio": 0.985,
+    "active_keys": 4,
+    "total_keys": 4,
     "last_refetch_time": "2026-11-04T15:28:45Z",
     "cached_aircraft_count": 48,
     "cached_active_flights_count": 6,
@@ -123,19 +127,28 @@ Returns cache metrics, hit rates, and upstream API call counts.
       "v2_flights": 720,
       "v2_routes": 45
     }
+  },
+  "meta": {
+    "timestamp": "2026-11-04T15:30:00Z",
+    "request_id": "req_01hxyz123"
   }
 }
 ```
 
 #### `POST /api/v1/cache/invalidate`
 Forcefully evicts all in-memory cache entries. Future queries will refetch fresh data upstream.
-- **Auth Required:** Yes (Requires `admin` scope)
+- **Auth Required:** Yes (Requires `admin` scope; returns `403 Forbidden` for non-admin tokens)
 - **Response (200 OK):**
 ```json
 {
   "success": true,
   "data": {
-    "message": "Cache invalidated successfully."
+    "message": "Cache invalidated successfully.",
+    "evicted_keys": 4
+  },
+  "meta": {
+    "timestamp": "2026-11-04T15:30:00Z",
+    "request_id": "req_01hxyz123"
   }
 }
 ```
@@ -152,6 +165,7 @@ Returns the consolidated live snapshot of the entire organization fleet, includi
     > [!WARNING]
     > **Admin Only & Debounced:** To prevent triggering upstream Infinite Flight rate-limit bans, `force_refresh=true` is **strictly restricted to tokens with `admin` scope** and is limited by a **mandatory global 15-second debounce window**. Non-admin requests with `force_refresh=true` will ignore this flag and receive cached data; multiple admin requests within 15 seconds will receive cached data with `meta.cached: true`.
   - `status` (string, optional): Filter by state (`STOPPED`, `IN_FLIGHT`, `ON_GROUND`).
+- **Traffic-Gated Background Refresh:** While clients are actively querying `/fleet/live` or `/fleet/stopped` (within a **180-second / 3-minute** activity window), a single-flight background warmer proactively refreshes `fleet:live:snapshot` shortly before its TTL expires (`cache.set` on completion) so clients continue receiving `< 5ms` cached responses. If no client requests arrive for 3 minutes, the warmer stops automatically until the next client request.
 - **Response (200 OK):**
 ```json
 {
@@ -248,6 +262,7 @@ Returns telemetry, persistence state, and schedule status for a single aircraft.
 #### `GET /api/v1/fleet/events`
 Returns recent state-transition and ACARS events detected across fusion polling cycles (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`).
 - **Auth Required:** Yes (`read` scope)
+- **Traffic-Gated Background Refresh:** Polling `/fleet/events` also keeps the 180-second background snapshot warmer active so state transitions continue to be detected even if no other fleet endpoints are queried.
 - **Query Parameters:**
   - `since` (string, optional): ISO-8601 UTC timestamp; returns events strictly after this timestamp.
   - `event_type` (string, optional): Filter by `TAKEOFF`, `LANDING`, `STOPPED_TOD`, or `RESUMED`.
@@ -282,6 +297,10 @@ Returns recent state-transition and ACARS events detected across fusion polling 
   }
 }
 ```
+- **Discord Bot Usage (Cursor Polling):**
+  1. On bot startup, initialize `last_cursor` to the current UTC ISO-8601 timestamp (so historical startup events are skipped, or omit `since` to inspect recent events).
+  2. Every `30–60s`, poll `GET /api/v1/fleet/events?since={last_cursor}&limit=100` (polling `/fleet/events` automatically keeps the 180s background snapshot warmer alive).
+  3. Because events are returned newest-first and `since` filters strictly (`occurred_at > since`), iterate `reversed(data.events)` to post Discord notifications in chronological order (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`), then advance `last_cursor = data.events[0].occurred_at` when `data.count > 0`.
 
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`
 Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:schedules.write` via the rotating admin token pool).
@@ -345,13 +364,76 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 ### 3.3. Flights & Routes
 
 #### `GET /api/v1/flights/{flight_id}/route`
-Fetches the route breadcrumb trail for an active or recent flight.
-- **Auth Required:** Yes
-- **Caching:** 60 seconds TTL
+Fetches the chronological route breadcrumb trail for an active flight, filtering out Null Island `(0.0, 0.0)` coordinate artifacts.
+- **Auth Required:** Yes (`Authorization: Bearer <token>`)
+- **Query Parameters:**
+  - `session_id` (string, optional): Infinite Flight multiplayer session UUID. If omitted, OryxGate resolves the session containing `flight_id` from cached sessions/flights (`404` if not found).
+- **Caching:** Minimum **60 seconds** TTL (`CACHE_TTL_ROUTE`).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "flight_id": "348d1ba8-1e60-48ca-8278-42f019147de8",
+    "session_id": "89573c7f-d398-4281-bcc0-3e9b7f6b8492",
+    "count": 2,
+    "points": [
+      {
+        "latitude": 25.5299,
+        "longitude": -80.3370,
+        "altitude": 18429.9,
+        "track": 75.0,
+        "ground_speed": 194.7,
+        "date": "2021-01-06T16:20:27.3275657Z"
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-12-04T20:00:00Z",
+    "request_id": "req_abc123",
+    "cached": false,
+    "cache_age_seconds": 0.0
+  }
+}
+```
 
 #### `GET /api/v1/flights/{flight_id}/flightplan`
-Fetches the active filed flight plan (waypoints) for a flight.
-- **Auth Required:** Yes
+Fetches the active filed flight plan and waypoints for a flight, filtering out Null Island `(0.0, 0.0)` coordinate artifacts.
+- **Auth Required:** Yes (`Authorization: Bearer <token>`)
+- **Query Parameters:**
+  - `session_id` (string, optional): Infinite Flight multiplayer session UUID. If omitted, OryxGate resolves the session containing `flight_id` from cached sessions/flights (`404` if not found).
+- **Caching:** Minimum **60 seconds** TTL (`CACHE_TTL_ROUTE`).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "flight_id": "0b8cc273-d97d-4223-afac-907d09d8ca8b",
+    "session_id": "89573c7f-d398-4281-bcc0-3e9b7f6b8492",
+    "flight_plan_id": "4a57de08-a3b1-48ba-a081-adeff0a5b503",
+    "flight_plan_type": 1,
+    "last_update": "2021-01-06 15:35:04Z",
+    "waypoints": ["AMAHE", "ZESTY", "RW12R"],
+    "items": [
+      {
+        "name": "AMAHE",
+        "type": 0,
+        "identifier": null,
+        "altitude": -1,
+        "latitude": 26.9272,
+        "longitude": -77.4714,
+        "children": []
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-12-04T20:00:00Z",
+    "request_id": "req_abc124",
+    "cached": false,
+    "cache_age_seconds": 0.0
+  }
+}
+```
 
 ---
 
@@ -498,6 +580,63 @@ Identifies and links a pilot record using Infinite Flight Community username, `i
 
 ### 3.6. Infinite Flight Admin OAuth Pool
 
+#### `GET /api/v1/auth/if/login`
+Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Connect for an organization admin. Generates a cryptographic `state` and `code_verifier`, stages the pending flow non-destructively in memory (without overwriting any existing active token in `live_if_oauth_tokens`), and returns (or optionally redirects to) the authorization URL.
+- **Auth Required:** Yes (`admin` scope)
+- **Query Parameters:**
+  - `pilot_id` (int, required, `> 0`): Pilot ID of the organization admin being authorized.
+  - `redirect_uri` (string, optional): Override callback URL. Defaults to the gateway's `/api/v1/auth/if/callback` URL.
+  - `redirect` (bool, optional, default `false`): When `true`, responds with `307 Temporary Redirect` to `authorization_url` instead of JSON.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 10,
+    "state": "random_urlsafe_state",
+    "authorization_url": "https://api.infiniteflight.com/auth/v2/connect/authorize?client_id=...&response_type=code&..."
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:00Z",
+    "request_id": "req_12345"
+  }
+}
+```
+- **Error Responses:**
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+  - `422 Unprocessable Entity`: Missing or invalid `pilot_id`.
+  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
+
+#### `GET /api/v1/auth/if/callback`
+OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates and consumes the single-use `state` from the staged pending flows (rejecting unknown, replayed, or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
+- **Auth Required:** No (authenticated via single-use cryptographic `state`)
+- **Query Parameters:**
+  - `code` (string, required unless `error` is present): Authorization code from Infinite Flight Connect.
+  - `state` (string, required unless `error` is present): CSRF/PKCE state parameter.
+  - `error` (string, optional): OAuth error code returned by Infinite Flight Connect.
+  - `error_description` (string, optional): Human-readable OAuth error description.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 10,
+    "if_user_id": "uuid-10",
+    "scope": "openid profile offline_access",
+    "expires_at": "2026-11-28T20:00:00Z",
+    "is_valid": true
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:05Z",
+    "request_id": "req_12346"
+  }
+}
+```
+- **Error Responses:**
+  - `400 Bad Request`: OAuth error returned by provider, missing `code`/`state`, invalid/unknown `state`, or expired pending `state`.
+  - `502 Bad Gateway`: Upstream `/connect/token` exchange failed or returned an invalid payload.
+  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
+
 #### `GET /api/v1/auth/if/status`
 Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
 - **Auth Required:** Yes (`admin` scope)
@@ -520,6 +659,12 @@ Returns the health and validity status of all signed-in organization admin token
         "is_expired": false
       }
     ]
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:10Z",
+    "request_id": "req_12347"
   }
 }
 ```
+- **Error Responses:**
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
