@@ -1,10 +1,15 @@
 """Live fleet state fusion engine (TASK-4.4 - TASK-4.6)."""
 
 import asyncio
+import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
+
+from pydantic import BaseModel, Field
 
 from app.models.fleet import (
     AircraftState,
@@ -899,3 +904,131 @@ def _format_stopped_duration(seconds: float) -> str:
     if seconds < 3600.0:
         return f"{int(seconds // 60.0)}m ago"
     return f"{seconds / 3600.0:.1f}h ago"
+
+
+class FleetEventType(StrEnum):
+    """State-transition event types emitted across fleet polling cycles."""
+
+    TAKEOFF = "TAKEOFF"
+    LANDING = "LANDING"
+    STOPPED_TOD = "STOPPED_TOD"
+    RESUMED = "RESUMED"
+
+
+class FleetEventTelemetry(BaseModel):
+    """Compact telemetry snapshot attached to a fleet state-transition event."""
+
+    latitude: float
+    longitude: float
+    altitude: float = 0.0
+    ground_speed: float = 0.0
+
+
+class FleetEvent(BaseModel):
+    """State-transition event recorded between consecutive fleet snapshots."""
+
+    event_id: str = Field(..., description="Unique event identifier")
+    event_type: FleetEventType = Field(..., description="Transition type")
+    occurred_at: datetime = Field(..., description="UTC timestamp when transition was observed")
+    aircraft_id: str = Field(..., description="Organization aircraft UUID")
+    registration: str = Field(..., description="Airframe registration")
+    flight_id: str | None = Field(default=None, description="Multiplayer flight UUID if active")
+    callsign: str | None = Field(default=None, description="Callsign if known")
+    pilot: PilotMetadata | None = Field(default=None, description="Pilot metadata if known")
+    telemetry: FleetEventTelemetry | None = Field(
+        default=None, description="Position/speed telemetry at event time"
+    )
+
+
+def _classify_transition(
+    prev: AircraftState,
+    curr: AircraftState,
+    *,
+    stopped_at_tod: bool = False,
+) -> FleetEventType | None:
+    if prev == curr:
+        return None
+    if curr == AircraftState.STOPPED:
+        return FleetEventType.STOPPED_TOD if stopped_at_tod else None
+    if prev == AircraftState.ON_GROUND and curr == AircraftState.IN_FLIGHT:
+        return FleetEventType.TAKEOFF
+    if curr == AircraftState.ON_GROUND and prev in (AircraftState.IN_FLIGHT, AircraftState.STOPPED):
+        return FleetEventType.LANDING
+    if prev == AircraftState.STOPPED and curr == AircraftState.IN_FLIGHT:
+        return FleetEventType.RESUMED
+    return None
+
+
+class FleetEventTracker:
+    """In-memory ring buffer tracking aircraft state transitions across snapshots."""
+
+    def __init__(self, max_events: int = 1000) -> None:
+        self._last_states: dict[str, AircraftState] = {}
+        self._events: deque[FleetEvent] = deque(maxlen=max_events)
+        self._initialized = False
+
+    def record_snapshot(self, snapshot: LiveFleetSnapshot) -> list[FleetEvent]:
+        """Compare snapshot against prior states and record any new transitions."""
+        emitted: list[FleetEvent] = []
+        if not self._initialized:
+            for ac in snapshot.aircraft:
+                self._last_states[ac.aircraft_id] = ac.state
+            self._initialized = True
+            return emitted
+
+        occurred_at = normalize_utc_datetime(snapshot.generated_at)
+        for ac in snapshot.aircraft:
+            prev = self._last_states.get(ac.aircraft_id)
+            if prev is not None:
+                event_type = _classify_transition(
+                    prev, ac.state, stopped_at_tod=ac.stopped_at_tod
+                )
+                if event_type is not None:
+                    telemetry = (
+                        FleetEventTelemetry(
+                            latitude=ac.telemetry.latitude,
+                            longitude=ac.telemetry.longitude,
+                            altitude=ac.telemetry.altitude,
+                            ground_speed=ac.telemetry.ground_speed,
+                        )
+                        if ac.telemetry is not None
+                        else None
+                    )
+                    callsign = (
+                        ac.multiplayer.callsign
+                        or (ac.active_schedule.callsign if ac.active_schedule is not None else None)
+                    )
+                    ev = FleetEvent(
+                        event_id=f"evt_{uuid.uuid4().hex[:12]}",
+                        event_type=event_type,
+                        occurred_at=occurred_at,
+                        aircraft_id=ac.aircraft_id,
+                        registration=ac.registration,
+                        flight_id=ac.multiplayer.flight_id,
+                        callsign=callsign,
+                        pilot=ac.pilot,
+                        telemetry=telemetry,
+                    )
+                    self._events.append(ev)
+                    emitted.append(ev)
+            self._last_states[ac.aircraft_id] = ac.state
+        return emitted
+
+    def query(
+        self,
+        *,
+        since: datetime | None = None,
+        event_type: FleetEventType | None = None,
+        limit: int = 100,
+    ) -> list[FleetEvent]:
+        """Return matching events ordered newest-first up to limit."""
+        since_utc = normalize_utc_datetime(since) if since is not None else None
+        results: list[FleetEvent] = []
+        for ev in reversed(self._events):
+            if since_utc is not None and ev.occurred_at <= since_utc:
+                continue
+            if event_type is not None and ev.event_type != event_type:
+                continue
+            results.append(ev)
+        results.sort(key=lambda item: item.occurred_at, reverse=True)
+        return results[:limit]
