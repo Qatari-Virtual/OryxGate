@@ -178,10 +178,18 @@ class IFLiveClient:
         while True:
             using_server = use_server_token and self._server_token_provider is not None
             lease: TokenLease | None = None
+            access_token: str
             if using_server and self._server_token_provider is not None:
-                access_token = await self._server_token_provider.get_token()
-                actor_label = "s2s"
-            else:
+                try:
+                    access_token = await self._server_token_provider.get_token()
+                    actor_label = "s2s"
+                except IFLiveAuthError as exc:
+                    logger.warning(
+                        "IF v3 S2S token unavailable (%s); falling back to pilot OAuth token",
+                        exc,
+                    )
+                    using_server = False
+            if not using_server:
                 lease = await self._token_manager.get_next_token()
                 access_token = lease.access_token
                 actor_label = f"pilot_id={lease.pilot_id}"

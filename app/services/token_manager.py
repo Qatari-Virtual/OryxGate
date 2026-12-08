@@ -390,6 +390,7 @@ class ServerTokenProvider:
         client_secret: str,
         auth_base_url: str = DEFAULT_IF_AUTH_BASE_URL,
         refresh_buffer_seconds: int = 60,
+        failure_cooldown_seconds: float = 300.0,
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = 15.0,
         clock: Callable[[], float] = time.monotonic,
@@ -398,12 +399,14 @@ class ServerTokenProvider:
         self._client_secret = client_secret
         self._auth_base_url = auth_base_url.rstrip("/")
         self._refresh_buffer_seconds = refresh_buffer_seconds
+        self._failure_cooldown_seconds = failure_cooldown_seconds
         self._http_client = http_client
         self._request_timeout = request_timeout
         self._clock = clock
         self._lock = asyncio.Lock()
         self._access_token: str | None = None
         self._expires_at: float = 0.0
+        self._disabled_until: float = 0.0
 
     def invalidate(self) -> None:
         """Clear the cached server token so the next get_token() fetches a new one."""
@@ -420,6 +423,12 @@ class ServerTokenProvider:
                 and now < (self._expires_at - self._refresh_buffer_seconds)
             ):
                 return self._access_token
+            if not force_refresh and now < self._disabled_until:
+                raise IFLiveAuthError(
+                    "Infinite Flight client_credentials token is in cooldown after rejection",
+                    error_code="IF_CLIENT_CREDENTIALS_COOLDOWN",
+                    status_code=400,
+                )
 
             token_url = f"{self._auth_base_url}/connect/token"
             form_data = {
@@ -446,6 +455,8 @@ class ServerTokenProvider:
                 ) from exc
 
             if response.status_code != 200:
+                if response.status_code in (400, 401):
+                    self._disabled_until = self._clock() + self._failure_cooldown_seconds
                 detail = response.text[:200]
                 raise IFLiveAuthError(
                     f"Infinite Flight client_credentials token request failed "
@@ -466,4 +477,5 @@ class ServerTokenProvider:
             expires_in = float(payload.get("expires_in") or 1800)
             self._access_token = access_token
             self._expires_at = self._clock() + max(0.0, expires_in)
+            self._disabled_until = 0.0
             return access_token

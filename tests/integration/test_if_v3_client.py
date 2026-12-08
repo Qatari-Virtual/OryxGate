@@ -719,3 +719,50 @@ async def test_server_token_401_invalidates_and_refreshes_once(
 
     assert sessions == [{"id": "s1"}]
     assert issued == 2
+
+
+@respx.mock
+async def test_server_token_unauthorized_client_falls_back_to_admin_pool(
+    token_manager: TokenManager,
+) -> None:
+    """When client_credentials fails (e.g. 400 unauthorized_client), fall back to TokenManager with cooldown."""
+    from app.services.token_manager import ServerTokenProvider
+
+    token_calls = 0
+
+    def handle_s2s(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        token_calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": "unauthorized_client",
+                "error_description": "This client application is not allowed to use the specified grant type.",
+            },
+        )
+
+    respx.post("https://api.infiniteflight.com/auth/v2/connect/token").mock(side_effect=handle_s2s)
+
+    seen_auth: list[str | None] = []
+
+    def handle_sessions(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("Authorization"))
+        return httpx.Response(200, json={"errorCode": 0, "result": [{"id": "s1"}]})
+
+    respx.get(f"{V3_BASE}/sessions").mock(side_effect=handle_sessions)
+
+    s2s_provider = ServerTokenProvider(client_id="cid", client_secret="csec")
+    async with IFLiveClient(
+        token_manager,
+        organization_id=ORG_ID,
+        server_token_provider=s2s_provider,
+        jitter=False,
+    ) as client:
+        first = await client.get_sessions()
+        second = await client.get_sessions()
+
+    assert first == [{"id": "s1"}]
+    assert second == [{"id": "s1"}]
+    assert seen_auth == ["Bearer tok_admin_1", "Bearer tok_admin_1"]
+    assert token_calls == 1
+
