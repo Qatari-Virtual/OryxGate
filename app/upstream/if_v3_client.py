@@ -11,8 +11,8 @@ from typing import Any
 import httpx
 import orjson
 
-from app.core.exceptions import IFLiveAPIError, IFLiveRateLimitError
-from app.services.token_manager import TokenLease, TokenManager
+from app.core.exceptions import IFLiveAPIError, IFLiveAuthError, IFLiveRateLimitError
+from app.services.token_manager import ServerTokenProvider, TokenLease, TokenManager
 
 logger = logging.getLogger("oryxgate.upstream.if_v3")
 
@@ -30,6 +30,7 @@ class IFLiveClient:
         token_manager: TokenManager,
         *,
         organization_id: str,
+        server_token_provider: ServerTokenProvider | None = None,
         base_url: str = DEFAULT_IF_V3_BASE_URL,
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = 15.0,
@@ -43,6 +44,7 @@ class IFLiveClient:
             raise ValueError("max_retries must be non-negative")
         self._token_manager = token_manager
         self._organization_id = organization_id
+        self._server_token_provider = server_token_provider
         self._base_url = base_url.rstrip("/")
         self._http_client = http_client
         self._owns_client = http_client is None
@@ -165,16 +167,35 @@ class IFLiveClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: Any = None,
+        use_server_token: bool = False,
     ) -> Any:
         """Execute an authenticated v3 request with 401 failover and 429/5xx retries."""
         client = self._ensure_client()
         url = f"{self._base_url}{path}"
         retry_attempt = 0
+        server_auth_retried = False
 
         while True:
-            lease: TokenLease = await self._token_manager.get_next_token()
+            using_server = use_server_token and self._server_token_provider is not None
+            lease: TokenLease | None = None
+            access_token: str
+            if using_server and self._server_token_provider is not None:
+                try:
+                    access_token = await self._server_token_provider.get_token()
+                    actor_label = "s2s"
+                except IFLiveAuthError as exc:
+                    logger.warning(
+                        "IF v3 S2S token unavailable (%s); falling back to pilot OAuth token",
+                        exc,
+                    )
+                    using_server = False
+            if not using_server:
+                lease = await self._token_manager.get_next_token()
+                access_token = lease.access_token
+                actor_label = f"pilot_id={lease.pilot_id}"
+
             headers = {
-                "Authorization": f"Bearer {lease.access_token}",
+                "Authorization": f"Bearer {access_token}",
                 "Accept": "application/json",
             }
             req_start = time.perf_counter()
@@ -210,17 +231,35 @@ class IFLiveClient:
 
             elapsed_ms = (time.perf_counter() - req_start) * 1000.0
             logger.info(
-                "IF v3 %s %s -> %d (%.1fms, pilot_id=%s)",
+                "IF v3 %s %s -> %d (%.1fms, %s)",
                 method,
                 path,
                 response.status_code,
                 elapsed_ms,
-                lease.pilot_id,
+                actor_label,
             )
 
             if response.status_code == 401 or (
                 response.status_code == 403 and "API key is forbidden" in response.text
             ):
+                if using_server and self._server_token_provider is not None:
+                    self._server_token_provider.invalidate()
+                    if not server_auth_retried:
+                        server_auth_retried = True
+                        logger.warning(
+                            "IF v3 auth error %d on %s %s (s2s); refreshing client_credentials token",
+                            response.status_code,
+                            method,
+                            path,
+                        )
+                        continue
+                    raise IFLiveAuthError(
+                        f"Infinite Flight v3 S2S token rejected (HTTP {response.status_code})",
+                        error_code="IF_S2S_AUTH_FAILED",
+                        status_code=response.status_code,
+                    )
+
+                assert lease is not None
                 logger.warning(
                     "IF v3 auth/forbidden error %d on %s %s (pilot_id=%s); "
                     "marking token invalid and failing over",
@@ -238,22 +277,23 @@ class IFLiveClient:
             if response.status_code == 429:
                 parsed_wait = self._parse_retry_after_seconds(response)
                 delay = self._compute_backoff(retry_attempt, parsed_seconds=parsed_wait)
-                self._token_manager.mark_rate_limited(lease.pilot_id, delay)
-                if self._token_manager.has_available_token():
-                    logger.warning(
-                        "IF v3 rate limited (429) on %s %s (pilot_id=%s); "
-                        "failing over to next admin token",
-                        method,
-                        path,
-                        lease.pilot_id,
-                    )
-                    continue
+                if not using_server and lease is not None:
+                    self._token_manager.mark_rate_limited(lease.pilot_id, delay)
+                    if self._token_manager.has_available_token():
+                        logger.warning(
+                            "IF v3 rate limited (429) on %s %s (pilot_id=%s); "
+                            "failing over to next admin token",
+                            method,
+                            path,
+                            lease.pilot_id,
+                        )
+                        continue
                 if retry_attempt < self._max_retries and delay <= self._max_retry_sleep_seconds:
                     logger.warning(
-                        "IF v3 rate limited (429) on %s %s (pilot_id=%s); sleeping %.2fs (attempt %d/%d)",
+                        "IF v3 rate limited (429) on %s %s (%s); sleeping %.2fs (attempt %d/%d)",
                         method,
                         path,
-                        lease.pilot_id,
+                        actor_label,
                         delay,
                         retry_attempt + 1,
                         self._max_retries,
@@ -291,11 +331,11 @@ class IFLiveClient:
 
             if response.status_code >= 400:
                 logger.warning(
-                    "IF v3 client error %d on %s %s (pilot_id=%s): %s",
+                    "IF v3 client error %d on %s %s (%s): %s",
                     response.status_code,
                     method,
                     path,
-                    lease.pilot_id,
+                    actor_label,
                     response.text[:300],
                 )
                 raise IFLiveAPIError(
@@ -399,12 +439,16 @@ class IFLiveClient:
 
     async def get_sessions(self) -> list[dict[str, Any]]:
         """Fetch active Infinite Flight multiplayer sessions from PublicApi v3."""
-        payload = await self._request("GET", "/sessions")
+        payload = await self._request("GET", "/sessions", use_server_token=True)
         return self._extract_list_payload(payload)
 
     async def get_flights(self, session_id: str) -> list[dict[str, Any]]:
         """Fetch all active flights in a multiplayer session from PublicApi v3."""
-        payload = await self._request("GET", f"/sessions/{session_id}/flights")
+        payload = await self._request(
+            "GET",
+            f"/sessions/{session_id}/flights",
+            use_server_token=True,
+        )
         return self._extract_list_payload(payload)
 
     async def get_flight_route(self, session_id: str, flight_id: str) -> list[dict[str, Any]]:
@@ -412,6 +456,7 @@ class IFLiveClient:
         payload = await self._request(
             "GET",
             f"/sessions/{session_id}/flights/{flight_id}/route",
+            use_server_token=True,
         )
         return self._extract_list_payload(payload)
 
@@ -420,6 +465,7 @@ class IFLiveClient:
         payload = await self._request(
             "GET",
             f"/sessions/{session_id}/flights/{flight_id}/flightplan",
+            use_server_token=True,
         )
         return self._extract_dict_payload(payload)
 
@@ -437,5 +483,6 @@ class IFLiveClient:
             "GET",
             f"/users/{user_id}/flights",
             params=params or None,
+            use_server_token=True,
         )
         return self._extract_list_payload(payload)

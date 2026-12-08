@@ -32,7 +32,7 @@ from app.services.fleet_fusion import (
     FleetEventType,
     LiveFleetService,
 )
-from app.services.token_manager import TokenManager
+from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
 
@@ -249,6 +249,24 @@ def _get_force_refresh_lock(request: Request) -> asyncio.Lock:
     return lock
 
 
+def get_server_token_provider(
+    request: Request,
+    settings: Settings,
+) -> ServerTokenProvider | None:
+    """Return a shared app-level ServerTokenProvider when client_id and client_secret are set."""
+    if not (settings.if_client_id and settings.if_client_secret is not None):
+        return None
+    provider = getattr(request.app.state, "if_server_token_provider", None)
+    if not isinstance(provider, ServerTokenProvider):
+        provider = ServerTokenProvider(
+            client_id=settings.if_client_id,
+            client_secret=settings.if_client_secret.get_secret_value(),
+            auth_base_url=settings.if_auth_base_url,
+        )
+        request.app.state.if_server_token_provider = provider
+    return provider
+
+
 def get_fleet_fetcher(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
@@ -259,6 +277,7 @@ def get_fleet_fetcher(
     if cooldowns is None:
         cooldowns = {}
         request.app.state.if_token_cooldowns = cooldowns
+    server_token_provider = get_server_token_provider(request, settings)
 
     async def _fetch_live_fleet() -> LiveFleetSnapshot:
         db = DatabaseManager(settings)
@@ -279,6 +298,7 @@ def get_fleet_fetcher(
             async with IFLiveClient(
                 token_manager,
                 organization_id=settings.if_organization_id,
+                server_token_provider=server_token_provider,
             ) as if_client:
                 roster_res = await cache.get_or_fetch(
                     "upstream:v3:roster",

@@ -7,7 +7,7 @@ from typing import Annotated, Any, Protocol
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from app.api.v1.fleet import get_app_cache
+from app.api.v1.fleet import get_app_cache, get_server_token_provider
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache, CacheLookupResult
 from app.core.exceptions import current_iso_timestamp, get_request_id
@@ -15,7 +15,7 @@ from app.core.security import CallerContext, get_current_token
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
 from app.services.corridor_scorer import is_null_island
-from app.services.token_manager import TokenManager
+from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
 
@@ -103,10 +103,12 @@ class _DefaultFlightUpstreamProvider:
         cache: AsyncTTLCache,
         *,
         cooldowns: dict[int, float] | None = None,
+        server_token_provider: ServerTokenProvider | None = None,
     ) -> None:
         self._settings = settings
         self._cache = cache
         self._cooldowns = cooldowns
+        self._server_token_provider = server_token_provider
 
     async def _run_with_client(
         self,
@@ -130,6 +132,7 @@ class _DefaultFlightUpstreamProvider:
             async with IFLiveClient(
                 token_manager,
                 organization_id=self._settings.if_organization_id,
+                server_token_provider=self._server_token_provider,
             ) as if_client:
                 return await fn(if_client)
         finally:
@@ -202,7 +205,12 @@ def get_flight_upstream_provider(
     if cooldowns is None:
         cooldowns = {}
         request.app.state.if_token_cooldowns = cooldowns
-    return _DefaultFlightUpstreamProvider(settings=settings, cache=cache, cooldowns=cooldowns)
+    return _DefaultFlightUpstreamProvider(
+        settings=settings,
+        cache=cache,
+        cooldowns=cooldowns,
+        server_token_provider=get_server_token_provider(request, settings),
+    )
 
 
 def _valid_coords(lat_raw: Any, lon_raw: Any) -> tuple[float, float] | None:

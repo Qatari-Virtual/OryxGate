@@ -1,6 +1,7 @@
 """Unit tests for AsyncTTLCache with stampede protection (TASK-3.1)."""
 
 import asyncio
+import logging
 import time
 from typing import Any
 
@@ -250,8 +251,10 @@ async def test_invalid_ttl_raises_value_error() -> None:
 
 async def test_concurrent_misses_coalesce_stale_fallback_and_log_error(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent callers on a failed refresh invoke fetcher once and share stale fallback."""
+    monkeypatch.setattr(logging.getLogger("oryxgate"), "propagate", True)
     clock = FakeClock()
     cache = AsyncTTLCache(default_ttl=10.0, clock=clock)
     cache.set("positions", [{"id": "ac1"}])
