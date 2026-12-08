@@ -589,3 +589,61 @@ async def test_mark_rate_limited_skips_cooled_down_admin() -> None:
     manager.mark_rate_limited(1, 60.0)
     leases = [await manager.get_next_token() for _ in range(4)]
     assert [lease.pilot_id for lease in leases] == [422, 967, 422, 967]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_server_token_provider_caches_and_refreshes_before_expiry() -> None:
+    """ServerTokenProvider caches client_credentials token and refreshes within buffer."""
+    from app.services.token_manager import ServerTokenProvider
+
+    now = 1000.0
+
+    def clock() -> float:
+        return now
+
+    token_calls = 0
+
+    def handle_token(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        token_calls += 1
+        body = request.content.decode("utf-8")
+        assert "grant_type=client_credentials" in body
+        assert "client_id=s2s-client" in body
+        assert "client_secret=s2s-secret" in body
+        assert "scope=" not in body
+        return httpx.Response(
+            200,
+            json={"access_token": f"s2s_tok_{token_calls}", "expires_in": 1800},
+        )
+
+    respx.post(IF_TOKEN_URL).mock(side_effect=handle_token)
+    provider = ServerTokenProvider(
+        client_id="s2s-client",
+        client_secret="s2s-secret",
+        refresh_buffer_seconds=60,
+        clock=clock,
+    )
+
+    assert await provider.get_token() == "s2s_tok_1"
+    now += 1700.0  # 100s remaining > 60s buffer -> still cached
+    assert await provider.get_token() == "s2s_tok_1"
+    assert token_calls == 1
+
+    now += 50.0  # 50s remaining < 60s buffer -> pre-expiry refresh
+    assert await provider.get_token() == "s2s_tok_2"
+    assert token_calls == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_server_token_provider_raises_if_live_auth_error_on_failure() -> None:
+    """ServerTokenProvider raises IFLiveAuthError on non-200 /connect/token responses."""
+    from app.services.token_manager import ServerTokenProvider
+
+    respx.post(IF_TOKEN_URL).mock(
+        return_value=httpx.Response(401, json={"error": "invalid_client"})
+    )
+    provider = ServerTokenProvider(client_id="bad-id", client_secret="bad-secret")
+    with pytest.raises(IFLiveAuthError):
+        await provider.get_token()

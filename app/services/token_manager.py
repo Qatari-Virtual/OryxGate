@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -16,7 +17,7 @@ logger = logging.getLogger("oryxgate.services.token_manager")
 
 DEFAULT_IF_AUTH_BASE_URL = "https://api.infiniteflight.com/auth/v2"
 
-__all__ = ["IFLiveAuthError", "TokenLease", "TokenManager"]
+__all__ = ["IFLiveAuthError", "ServerTokenProvider", "TokenLease", "TokenManager"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,3 +378,92 @@ class TokenManager:
             status_code=response.status_code,
             pilot_id=pilot_id,
         )
+
+
+class ServerTokenProvider:
+    """Caches and refreshes an IF Auth v2 client_credentials token for public data routes."""
+
+    def __init__(
+        self,
+        *,
+        client_id: str,
+        client_secret: str,
+        auth_base_url: str = DEFAULT_IF_AUTH_BASE_URL,
+        refresh_buffer_seconds: int = 60,
+        http_client: httpx.AsyncClient | None = None,
+        request_timeout: float = 15.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._auth_base_url = auth_base_url.rstrip("/")
+        self._refresh_buffer_seconds = refresh_buffer_seconds
+        self._http_client = http_client
+        self._request_timeout = request_timeout
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._access_token: str | None = None
+        self._expires_at: float = 0.0
+
+    def invalidate(self) -> None:
+        """Clear the cached server token so the next get_token() fetches a new one."""
+        self._access_token = None
+        self._expires_at = 0.0
+
+    async def get_token(self, *, force_refresh: bool = False) -> str:
+        """Return a cached client_credentials access token, refreshing before expiry."""
+        async with self._lock:
+            now = self._clock()
+            if (
+                not force_refresh
+                and self._access_token is not None
+                and now < (self._expires_at - self._refresh_buffer_seconds)
+            ):
+                return self._access_token
+
+            token_url = f"{self._auth_base_url}/connect/token"
+            form_data = {
+                "grant_type": "client_credentials",
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+            }
+
+            try:
+                if self._http_client is not None:
+                    response = await self._http_client.post(
+                        token_url,
+                        data=form_data,
+                        timeout=self._request_timeout,
+                    )
+                else:
+                    async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+                        response = await client.post(token_url, data=form_data)
+            except httpx.RequestError as exc:
+                raise IFLiveAuthError(
+                    f"Network error requesting Infinite Flight client_credentials token: {exc}",
+                    error_code="IF_AUTH_UNREACHABLE",
+                    status_code=503,
+                ) from exc
+
+            if response.status_code != 200:
+                detail = response.text[:200]
+                raise IFLiveAuthError(
+                    f"Infinite Flight client_credentials token request failed "
+                    f"(HTTP {response.status_code}): {detail}",
+                    error_code="IF_CLIENT_CREDENTIALS_FAILED",
+                    status_code=response.status_code,
+                )
+
+            payload = response.json()
+            access_token = payload.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise IFLiveAuthError(
+                    "Infinite Flight client_credentials response missing access_token",
+                    error_code="IF_CLIENT_CREDENTIALS_INVALID",
+                    status_code=502,
+                )
+
+            expires_in = float(payload.get("expires_in") or 1800)
+            self._access_token = access_token
+            self._expires_at = self._clock() + max(0.0, expires_in)
+            return access_token

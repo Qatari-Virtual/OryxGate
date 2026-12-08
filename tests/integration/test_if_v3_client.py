@@ -619,3 +619,103 @@ async def test_403_api_key_forbidden_marks_token_invalid_and_fails_over() -> Non
 
     assert aircraft == [{"id": "ac-1"}]
     assert any(pid == 29 for pid, _reason in model.invalidated)
+
+
+@respx.mock
+async def test_public_endpoints_use_server_token_while_org_endpoints_use_admin_pool(
+    token_manager: TokenManager,
+) -> None:
+    """Public data endpoints use ServerTokenProvider; org endpoints stay on TokenManager."""
+    from app.services.token_manager import ServerTokenProvider
+
+    token_calls = 0
+
+    def handle_s2s(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        token_calls += 1
+        return httpx.Response(200, json={"access_token": "s2s_public_tok", "expires_in": 1800})
+
+    respx.post("https://api.infiniteflight.com/auth/v2/connect/token").mock(side_effect=handle_s2s)
+
+    seen_auth: dict[str, str | None] = {}
+
+    def capture_auth(key: str, payload: Any) -> Any:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            seen_auth[key] = request.headers.get("Authorization")
+            return httpx.Response(200, json=payload)
+
+        return _handler
+
+    respx.get(f"{V3_BASE}/sessions").mock(
+        side_effect=capture_auth("sessions", {"errorCode": 0, "result": [{"id": "s1"}]})
+    )
+    respx.get(f"{V3_BASE}/sessions/s1/flights").mock(
+        side_effect=capture_auth("flights", {"errorCode": 0, "result": [{"flightId": "f1"}]})
+    )
+    respx.get(f"{V3_BASE}/sessions/s1/flights/f1/route").mock(
+        side_effect=capture_auth("route", {"errorCode": 0, "result": []})
+    )
+    respx.get(f"{V3_BASE}/sessions/s1/flights/f1/flightplan").mock(
+        side_effect=capture_auth("flightplan", {"errorCode": 0, "result": {"flightId": "f1"}})
+    )
+    respx.get(f"{V3_BASE}/users/u1/flights").mock(
+        side_effect=capture_auth("user_flights", {"errorCode": 0, "result": {"data": []}})
+    )
+    respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(
+        side_effect=capture_auth("org_aircraft", {"errorCode": 0, "result": [{"id": "ac-1"}]})
+    )
+
+    s2s_provider = ServerTokenProvider(client_id="cid", client_secret="csec")
+    async with IFLiveClient(
+        token_manager,
+        organization_id=ORG_ID,
+        server_token_provider=s2s_provider,
+        jitter=False,
+    ) as client:
+        await client.get_sessions()
+        await client.get_flights("s1")
+        await client.get_flight_route("s1", "f1")
+        await client.get_flight_plan("s1", "f1")
+        await client.get_user_flights("u1")
+        await client.list_organization_aircraft()
+
+    assert token_calls == 1  # Cached across all 5 public calls
+    for public_key in ("sessions", "flights", "route", "flightplan", "user_flights"):
+        assert seen_auth[public_key] == "Bearer s2s_public_tok"
+    assert seen_auth["org_aircraft"] == "Bearer tok_admin_1"
+
+
+@respx.mock
+async def test_server_token_401_invalidates_and_refreshes_once(
+    token_manager: TokenManager,
+) -> None:
+    """A 401 on a public endpoint invalidates the cached S2S token and retries with a fresh one."""
+    from app.services.token_manager import ServerTokenProvider
+
+    issued = 0
+
+    def handle_s2s(request: httpx.Request) -> httpx.Response:
+        nonlocal issued
+        issued += 1
+        return httpx.Response(200, json={"access_token": f"s2s_v{issued}", "expires_in": 1800})
+
+    respx.post("https://api.infiniteflight.com/auth/v2/connect/token").mock(side_effect=handle_s2s)
+
+    def handle_sessions(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer s2s_v1":
+            return httpx.Response(401, json={"error": "expired"})
+        return httpx.Response(200, json={"errorCode": 0, "result": [{"id": "s1"}]})
+
+    respx.get(f"{V3_BASE}/sessions").mock(side_effect=handle_sessions)
+
+    s2s_provider = ServerTokenProvider(client_id="cid", client_secret="csec")
+    async with IFLiveClient(
+        token_manager,
+        organization_id=ORG_ID,
+        server_token_provider=s2s_provider,
+        jitter=False,
+    ) as client:
+        sessions = await client.get_sessions()
+
+    assert sessions == [{"id": "s1"}]
+    assert issued == 2
