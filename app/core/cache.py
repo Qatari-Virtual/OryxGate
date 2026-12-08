@@ -226,6 +226,10 @@ class AsyncTTLCache:
                 future.cancel()
             self._inflight.pop(key, None)
 
+    def peek_entry(self, key: str) -> CacheEntry[Any] | None:
+        """Return the raw CacheEntry for key without updating hit/miss counters."""
+        return self._entries.get(key)
+
     def invalidate(self, key: str) -> bool:
         """Remove a single key from the cache. Returns True if it existed."""
         return self._entries.pop(key, None) is not None
