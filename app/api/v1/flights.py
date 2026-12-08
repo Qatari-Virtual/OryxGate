@@ -1,12 +1,13 @@
 """Flight route breadcrumb and flight plan proxy endpoints (TASK-5.4)."""
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from app.api.v1.fleet import get_app_cache
+from app.api.v1.fleet import get_app_cache, get_server_token_provider
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache, CacheLookupResult
 from app.core.exceptions import current_iso_timestamp, get_request_id
@@ -14,12 +15,13 @@ from app.core.security import CallerContext, get_current_token
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
 from app.services.corridor_scorer import is_null_island
-from app.services.token_manager import TokenManager
+from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
 
 MIN_ROUTE_TTL_SECONDS = 60.0
 MIN_FLIGHTS_TTL_SECONDS = 20.0
+logger = logging.getLogger("oryxgate.api.flights")
 
 
 class RouteBreadcrumbPoint(BaseModel):
@@ -95,9 +97,18 @@ class FlightUpstreamProvider(Protocol):
 class _DefaultFlightUpstreamProvider:
     """Default IFLiveClient-backed provider with shared AsyncTTLCache session lookup."""
 
-    def __init__(self, settings: Settings, cache: AsyncTTLCache) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        cache: AsyncTTLCache,
+        *,
+        cooldowns: dict[int, float] | None = None,
+        server_token_provider: ServerTokenProvider | None = None,
+    ) -> None:
         self._settings = settings
         self._cache = cache
+        self._cooldowns = cooldowns
+        self._server_token_provider = server_token_provider
 
     async def _run_with_client(
         self,
@@ -110,11 +121,18 @@ class _DefaultFlightUpstreamProvider:
             token_manager = TokenManager(
                 tokens_model,
                 client_id=self._settings.if_client_id,
+                client_secret=(
+                    self._settings.if_client_secret.get_secret_value()
+                    if self._settings.if_client_secret is not None
+                    else None
+                ),
                 auth_base_url=self._settings.if_auth_base_url,
+                cooldowns=self._cooldowns,
             )
             async with IFLiveClient(
                 token_manager,
                 organization_id=self._settings.if_organization_id,
+                server_token_provider=self._server_token_provider,
             ) as if_client:
                 return await fn(if_client)
         finally:
@@ -143,13 +161,19 @@ class _DefaultFlightUpstreamProvider:
                             MIN_FLIGHTS_TTL_SECONDS, float(self._settings.cache_ttl_flights)
                         ),
                     )
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch flights for session %s during flight lookup: %s",
+                        sid,
+                        exc,
+                    )
                     continue
+                target_fid = flight_id.strip().lower()
                 for flight in flights_res.value:
                     fid = str(
                         flight.get("flightId") or flight.get("id") or flight.get("flight_id") or ""
-                    )
-                    if fid == flight_id:
+                    ).strip().lower()
+                    if fid == target_fid:
                         return sid
             return None
 
@@ -172,11 +196,21 @@ class _DefaultFlightUpstreamProvider:
 
 
 def get_flight_upstream_provider(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
 ) -> FlightUpstreamProvider:
     """FastAPI dependency returning the upstream flight data provider."""
-    return _DefaultFlightUpstreamProvider(settings=settings, cache=cache)
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
+    return _DefaultFlightUpstreamProvider(
+        settings=settings,
+        cache=cache,
+        cooldowns=cooldowns,
+        server_token_provider=get_server_token_provider(request, settings),
+    )
 
 
 def _valid_coords(lat_raw: Any, lon_raw: Any) -> tuple[float, float] | None:

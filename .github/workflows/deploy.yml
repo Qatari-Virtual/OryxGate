@@ -1,0 +1,77 @@
+name: Deploy OryxGate
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Remove .git directory
+        run: rm -rf .git
+
+      - name: Backup remote .env file
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: oryxgate
+          key: ${{ secrets.DEPLOY_KEY }}
+          port: 22
+          script: |
+            mkdir -p ~/oryxgate
+            if [ -f ~/oryxgate/.env ]; then
+              echo ".env file found, backing it up."
+              cp ~/oryxgate/.env ~/.env.bak
+            else
+              echo ".env file not found, skipping backup. (This is normal on first deploy)"
+            fi
+
+      - name: Copy files to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: oryxgate
+          key: ${{ secrets.DEPLOY_KEY }}
+          port: 22
+          source: "."
+          target: "~/oryxgate"
+          overwrite: true
+
+      - name: Restore .env, Install Dependencies & Restart
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: oryxgate
+          key: ${{ secrets.DEPLOY_KEY }}
+          port: 22
+          script: |
+            set -e
+            cd ~/oryxgate
+
+            if [ -f ~/.env.bak ]; then
+              echo "Restoring .env file."
+              mv ~/.env.bak ~/oryxgate/.env
+            fi
+
+            if [ ! -x .venv/bin/python3.11 ]; then
+              echo "Recreating .venv with Python 3.11..."
+              rm -rf .venv
+              python3.11 -m venv .venv
+            fi
+
+            echo "Installing dependencies..."
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -e .
+
+            echo "Restarting application with PM2..."
+            pm2 stop oryxgate || true
+            pm2 delete oryxgate || true
+            pm2 start ecosystem.config.js
+            pm2 save

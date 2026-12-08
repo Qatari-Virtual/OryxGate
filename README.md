@@ -110,6 +110,8 @@ All technical specifications are stored in the [`/docs`](file:///c:/Users/bum90/
 - [**API Specification (v1)**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/api-spec.md) — REST endpoint contracts, Bearer token auth, request/response models
 - [**Fleet Fusion Engine**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/fleet-fusion-engine.md) — Live fleet fusion, TOD hold heuristics, and matching math
 - [**Upstream Integrations**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/upstream-integrations.md) — Infinite Flight v2/v3, Crew Center, and MySQL contracts
+- [**Deployment & Downstream Integration**](docs/deployment-and-integration.md) — VPS PM2/Nginx deployment (`127.0.0.1:8003`) and integration rules for bots/backends
+- [**Developer Integration Guide**](docs/developer-guide.md) — Consumer guide for `/health`, `/fleet/live`, and `/fleet/stopped`
 - [**Live Data Verification**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/verification-guide.md) — Simulator & live.infiniteflight.com verification protocols
 - [**Implementation Roadmap**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/roadmap.md) — Phased milestones from scaffolding to production
 - [**Tasks & Sprints Plan**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/tasks-and-sprints.md) — Granular tasks, dependency graph, and acceptance criteria
