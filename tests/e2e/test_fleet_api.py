@@ -1005,10 +1005,12 @@ class TestAircraftClaimAndReleaseEndpoints:
                         return ac
                 return None
 
-            async def schedule_belongs_to_aircraft(
+            async def get_schedule_crew(
                 self, aircraft_id: str, schedule_id: str
-            ) -> bool:
-                return schedule_id == f"sched-for-{aircraft_id}"
+            ) -> set[str] | None:
+                if schedule_id == f"sched-for-{aircraft_id}":
+                    return set()
+                return None
 
             async def create_schedule(
                 self,
@@ -1089,6 +1091,15 @@ class TestAircraftClaimAndReleaseEndpoints:
         )
         assert wrong_pilot_resp.status_code == 409
         assert wrong_pilot_resp.json()["error"]["code"] == "CONFLICT"
+
+        # 409 when releasing A7-APA with another schedule on A7-APA that has no pilot assigned
+        other_sched_rel_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APA/release",
+            headers=headers,
+            json={"schedule_id": "sched-for-c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b"},
+        )
+        assert other_sched_rel_resp.status_code == 409
+        assert other_sched_rel_resp.json()["error"]["code"] == "CONFLICT"
 
         # 200 on releasing A7-APA with explicit schedule_id + pilot_if_user_id
         rel_resp = await async_client.post(
