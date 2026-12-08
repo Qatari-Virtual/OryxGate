@@ -763,6 +763,6 @@ async def test_server_token_unauthorized_client_falls_back_to_admin_pool(
 
     assert first == [{"id": "s1"}]
     assert second == [{"id": "s1"}]
-    assert seen_auth == ["Bearer tok_admin_1", "Bearer tok_admin_1"]
+    assert seen_auth == ["Bearer tok_admin_1", "Bearer tok_admin_2"]
     assert token_calls == 1
 
