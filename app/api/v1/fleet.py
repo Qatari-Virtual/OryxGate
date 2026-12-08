@@ -635,6 +635,10 @@ class FleetClaimProvider(Protocol):
 
     async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None: ...
 
+    async def schedule_belongs_to_aircraft(
+        self, aircraft_id: str, schedule_id: str
+    ) -> bool: ...
+
     async def create_schedule(
         self,
         aircraft_id: str,
@@ -712,6 +716,25 @@ class _DefaultFleetClaimProvider:
             None,
         )
 
+    async def schedule_belongs_to_aircraft(
+        self, aircraft_id: str, schedule_id: str
+    ) -> bool:
+        async def _op(if_client: IFLiveClient) -> bool:
+            schedules_res = await self._cache.get_or_fetch(
+                "upstream:v3:schedules",
+                if_client.list_organization_schedules,
+                ttl=max(60.0, float(self._settings.cache_ttl_schedules)),
+            )
+            return any(
+                str(s.get("id") or "") == schedule_id
+                and str(s.get("aircraftId") or s.get("aircraft_id") or "") == aircraft_id
+                for s in schedules_res.value
+                if isinstance(s, dict)
+            )
+
+        belongs: bool = await self._run_with_client(_op)
+        return belongs
+
     async def create_schedule(
         self,
         aircraft_id: str,
@@ -764,6 +787,31 @@ def get_fleet_claim_provider(
     )
 
 
+async def _resolve_aircraft_schedule_id(
+    provider: FleetClaimProvider,
+    aircraft: LiveAircraftState,
+    requested_schedule_id: str | None,
+) -> str | None:
+    """Resolve schedule ID and verify any explicit schedule_id belongs to aircraft."""
+    if requested_schedule_id is None:
+        return aircraft.active_schedule.id if aircraft.active_schedule is not None else None
+    is_active_match = (
+        aircraft.active_schedule is not None
+        and aircraft.active_schedule.id == requested_schedule_id
+    )
+    if not is_active_match and not await provider.schedule_belongs_to_aircraft(
+        aircraft.aircraft_id, requested_schedule_id
+    ):
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Schedule '{requested_schedule_id}' was not found for "
+                f"aircraft '{aircraft.registration}'."
+            ),
+        )
+    return requested_schedule_id
+
+
 @router.post(
     "/aircraft/{registration_or_id}/claim",
     response_model=ClaimAircraftResponse,
@@ -796,9 +844,7 @@ async def claim_aircraft(
             detail=f"Aircraft '{aircraft.registration}' is already claimed.",
         )
 
-    schedule_id = body.schedule_id or (
-        aircraft.active_schedule.id if aircraft.active_schedule is not None else None
-    )
+    schedule_id = await _resolve_aircraft_schedule_id(provider, aircraft, body.schedule_id)
     if not schedule_id:
         if not (body.callsign and body.origin_icao and body.destination_icao):
             raise HTTPException(
@@ -857,23 +903,27 @@ async def release_aircraft(
             detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
         )
 
-    schedule_id = body.schedule_id or (
-        aircraft.active_schedule.id if aircraft.active_schedule is not None else None
-    )
+    schedule_id = await _resolve_aircraft_schedule_id(provider, aircraft, body.schedule_id)
     if not schedule_id:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
             detail=f"Aircraft '{aircraft.registration}' has no active schedule to release.",
         )
 
-    pilot_id = body.pilot_if_user_id or (
-        aircraft.pilot.user_id if aircraft.pilot is not None else None
-    )
-    if not pilot_id:
+    if aircraft.pilot is None:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
             detail=f"Aircraft '{aircraft.registration}' has no assigned pilot to release.",
         )
+    if body.pilot_if_user_id is not None and body.pilot_if_user_id != aircraft.pilot.user_id:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=(
+                f"Pilot '{body.pilot_if_user_id}' is not assigned to "
+                f"aircraft '{aircraft.registration}'."
+            ),
+        )
+    pilot_id = aircraft.pilot.user_id
 
     await provider.remove_crew(schedule_id, pilot_id)
     cache.invalidate("upstream:v3:schedules")

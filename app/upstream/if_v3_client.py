@@ -165,6 +165,7 @@ class IFLiveClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: Any = None,
+        retry_on_ambiguous: bool = True,
     ) -> Any:
         """Execute an authenticated v3 request with 401 failover and 429/5xx retries."""
         client = self._ensure_client()
@@ -188,7 +189,7 @@ class IFLiveClient:
                     headers=headers,
                 )
             except httpx.RequestError as exc:
-                if retry_attempt < self._max_retries:
+                if retry_on_ambiguous and retry_attempt < self._max_retries:
                     delay = self._compute_backoff(retry_attempt)
                     logger.warning(
                         "IF v3 network error on %s %s (%s); retrying in %.2fs (attempt %d/%d)",
@@ -269,7 +270,7 @@ class IFLiveClient:
                 )
 
             if response.status_code >= 500:
-                if retry_attempt < self._max_retries:
+                if retry_on_ambiguous and retry_attempt < self._max_retries:
                     delay = self._compute_backoff(retry_attempt)
                     logger.warning(
                         "IF v3 server error %d on %s %s; retrying in %.2fs (attempt %d/%d)",
@@ -461,6 +462,7 @@ class IFLiveClient:
                 "destinationIcao": destination_icao,
                 "isTimeless": is_timeless,
             },
+            retry_on_ambiguous=False,
         )
         return self._extract_dict_payload(payload)
 
