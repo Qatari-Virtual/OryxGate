@@ -102,7 +102,7 @@ Checks the service health and upstream connectivity status.
 ```
 
 #### `GET /api/v1/cache/stats`
-Returns cache metrics, hit rates, and upstream API call counts.
+Returns cache metrics, hit rates, cached fleet counts, and upstream API call counts.
 - **Auth Required:** Yes
 - **Response (200 OK):**
 ```json
@@ -111,7 +111,11 @@ Returns cache metrics, hit rates, and upstream API call counts.
   "data": {
     "refetch_count": 142,
     "cache_hits": 9820,
+    "cache_misses": 142,
+    "stale_hits": 0,
     "hit_ratio": 0.985,
+    "active_keys": 4,
+    "total_keys": 4,
     "last_refetch_time": "2026-11-04T15:28:45Z",
     "cached_aircraft_count": 48,
     "cached_active_flights_count": 6,
@@ -123,19 +127,28 @@ Returns cache metrics, hit rates, and upstream API call counts.
       "v2_flights": 720,
       "v2_routes": 45
     }
+  },
+  "meta": {
+    "timestamp": "2026-11-04T15:30:00Z",
+    "request_id": "req_01hxyz123"
   }
 }
 ```
 
 #### `POST /api/v1/cache/invalidate`
 Forcefully evicts all in-memory cache entries. Future queries will refetch fresh data upstream.
-- **Auth Required:** Yes (Requires `admin` scope)
+- **Auth Required:** Yes (Requires `admin` scope; returns `403 Forbidden` for non-admin tokens)
 - **Response (200 OK):**
 ```json
 {
   "success": true,
   "data": {
-    "message": "Cache invalidated successfully."
+    "message": "Cache invalidated successfully.",
+    "evicted_keys": 4
+  },
+  "meta": {
+    "timestamp": "2026-11-04T15:30:00Z",
+    "request_id": "req_01hxyz123"
   }
 }
 ```
