@@ -1021,3 +1021,41 @@ class TestFleetEventsEndpoint:
         assert warmer.is_running is True
         await warmer.stop()
         assert warmer.is_running is False
+
+    async def test_non_tod_stop_does_not_emit_stopped_tod_event(self) -> None:
+        from app.services.fleet_fusion import FleetEventTracker
+
+        tracker = FleetEventTracker()
+        t0 = datetime(2026, 11, 4, 15, 0, 0, tzinfo=UTC)
+        t1 = datetime(2026, 11, 4, 15, 5, 0, tzinfo=UTC)
+
+        tracker.record_snapshot(
+            LiveFleetSnapshot.from_aircraft(
+                [
+                    LiveAircraftState(
+                        aircraft_id="ac-non-tod",
+                        registration="A7-ZAP",
+                        state=AircraftState.IN_FLIGHT,
+                        is_on_ground=False,
+                        is_actively_flying=True,
+                    )
+                ],
+                generated_at=t0,
+            )
+        )
+        emitted = tracker.record_snapshot(
+            LiveFleetSnapshot.from_aircraft(
+                [
+                    LiveAircraftState(
+                        aircraft_id="ac-non-tod",
+                        registration="A7-ZAP",
+                        state=AircraftState.STOPPED,
+                        is_on_ground=False,
+                        is_stopped=True,
+                        stopped_at_tod=False,
+                    )
+                ],
+                generated_at=t1,
+            )
+        )
+        assert emitted == []

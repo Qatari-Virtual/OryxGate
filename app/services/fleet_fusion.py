@@ -940,11 +940,16 @@ class FleetEvent(BaseModel):
     )
 
 
-def _classify_transition(prev: AircraftState, curr: AircraftState) -> FleetEventType | None:
+def _classify_transition(
+    prev: AircraftState,
+    curr: AircraftState,
+    *,
+    stopped_at_tod: bool = False,
+) -> FleetEventType | None:
     if prev == curr:
         return None
     if curr == AircraftState.STOPPED:
-        return FleetEventType.STOPPED_TOD
+        return FleetEventType.STOPPED_TOD if stopped_at_tod else None
     if prev == AircraftState.ON_GROUND and curr == AircraftState.IN_FLIGHT:
         return FleetEventType.TAKEOFF
     if curr == AircraftState.ON_GROUND and prev in (AircraftState.IN_FLIGHT, AircraftState.STOPPED):
@@ -975,7 +980,9 @@ class FleetEventTracker:
         for ac in snapshot.aircraft:
             prev = self._last_states.get(ac.aircraft_id)
             if prev is not None:
-                event_type = _classify_transition(prev, ac.state)
+                event_type = _classify_transition(
+                    prev, ac.state, stopped_at_tod=ac.stopped_at_tod
+                )
                 if event_type is not None:
                     telemetry = (
                         FleetEventTelemetry(
