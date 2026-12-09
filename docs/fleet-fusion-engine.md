@@ -102,7 +102,9 @@ Each unclaimed v2 flight associated with a known organization pilot is scored ag
 
 The airframe with the highest score $> 0$ wins the flight. Hangared aircraft (`visibility == 2`) are excluded from Pass 1 and Pass 2. Aircraft explicitly marked `Stopped` (`AircraftPersistenceState.Stopped == 4`) are only eligible in Pass 2 for their own assigned crew or `lastPilotId`, preventing unrelated org members' personal flights from masking a stopped airframe.
 
-> **Ground Multiplayer State:** If a matched multiplayer flight is on the ground (`isOnGround == True`, or `v3_pos.isOnGround == True` with `speed < 40` kt, or `speed < 40` kt and `altitude < 10000` ft MSL to account for high-elevation airports), it is reported as `ON_GROUND` (`is_on_ground = True`, `is_actively_flying = False`) with live `multiplayer` and `telemetry` metadata rather than `IN_FLIGHT`.
+> **Ground Multiplayer State (Persistent Aircraft):** Persistent organization aircraft remain visible in the Infinite Flight v2 multiplayer world on the ground (`ON_GROUND`, `ground_speed == 0`, `flight_id == aircraft_id`) even after the previous pilot parks and disconnects. Therefore, `is_in_multiplayer == True` with `ON_GROUND` and a populated `pilot` metadata **may represent the previous pilot who parked the airframe**, not an active pilot claiming the next flight. Downstream consumers and `/claim` must not treat `ON_GROUND` with a previous `pilot` as an active flight or active claim—only `IN_FLIGHT` / `STOPPED` states or an assigned schedule crew (`schedule.crew`) indicate an active claim.
+
+> **Primary `active_schedule` Selection:** When an airframe has multiple non-inactive schedules (`status` not in `Cancelled`/`Arrived`/`Completed`), `active_schedule` prefers schedules in order: (1) active-status (`InFlight`, `Boarding`, etc.) over `Scheduled`, (2) assigned to the matched pilot (`pilot.user_id`), and (3) having any assigned crew (`crew` / `pilotId`) over unassigned schedules.
 
 ---
 

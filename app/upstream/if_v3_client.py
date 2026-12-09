@@ -167,6 +167,7 @@ class IFLiveClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: Any = None,
+        retry_on_ambiguous: bool = True,
         use_server_token: bool = False,
     ) -> Any:
         """Execute an authenticated v3 request with 401 failover and 429/5xx retries."""
@@ -209,7 +210,7 @@ class IFLiveClient:
                     headers=headers,
                 )
             except httpx.RequestError as exc:
-                if retry_attempt < self._max_retries:
+                if retry_on_ambiguous and retry_attempt < self._max_retries:
                     delay = self._compute_backoff(retry_attempt)
                     logger.warning(
                         "IF v3 network error on %s %s (%s); retrying in %.2fs (attempt %d/%d)",
@@ -309,7 +310,7 @@ class IFLiveClient:
                 )
 
             if response.status_code >= 500:
-                if retry_attempt < self._max_retries:
+                if retry_on_ambiguous and retry_attempt < self._max_retries:
                     delay = self._compute_backoff(retry_attempt)
                     logger.warning(
                         "IF v3 server error %d on %s %s; retrying in %.2fs (attempt %d/%d)",
@@ -486,3 +487,55 @@ class IFLiveClient:
             use_server_token=True,
         )
         return self._extract_list_payload(payload)
+
+    async def create_aircraft_schedule(
+        self,
+        aircraft_id: str,
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+        flight_type: int = 1,
+        is_timeless: bool = True,
+    ) -> dict[str, Any]:
+        """Create a new schedule for an organization aircraft via live:schedules.write."""
+        payload = await self._request(
+            "POST",
+            f"/live/aircraft/{aircraft_id}/schedules",
+            json_body={
+                "callsign": callsign,
+                "flightType": flight_type,
+                "originIcao": origin_icao,
+                "destinationIcao": destination_icao,
+                "isTimeless": is_timeless,
+            },
+            retry_on_ambiguous=False,
+        )
+        return self._extract_dict_payload(payload)
+
+    async def assign_schedule_crew(
+        self,
+        schedule_id: str,
+        user_id: str,
+        *,
+        role: int = 0,
+    ) -> dict[str, Any]:
+        """Assign or update an organization member on an IF v3 schedule."""
+        payload = await self._request(
+            "PUT",
+            f"/live/schedules/{schedule_id}/crew/{user_id}",
+            json_body={"role": role},
+        )
+        return self._extract_dict_payload(payload)
+
+    async def remove_schedule_crew(
+        self,
+        schedule_id: str,
+        user_id: str,
+    ) -> dict[str, Any]:
+        """Remove a crew assignment from an IF v3 schedule."""
+        payload = await self._request(
+            "DELETE",
+            f"/live/schedules/{schedule_id}/crew/{user_id}",
+        )
+        return self._extract_dict_payload(payload)

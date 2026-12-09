@@ -346,6 +346,7 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
   "reason": "Pilot released aircraft"
 }
 ```
+  *(Note: `pilot_if_user_id`, `schedule_id`, and `reason` are optional when releasing the aircraft's currently active pilot and schedule.)*
 - **Response (200 OK):**
 ```json
 {

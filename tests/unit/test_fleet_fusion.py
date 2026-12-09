@@ -1504,3 +1504,64 @@ class TestSprint4SuiteAndBenchmark:
         assert by_reg["A7BBA"].state == AircraftState.ON_GROUND
         assert by_reg["A7BBA"].is_on_ground is True
         assert by_reg["A7BBA"].is_actively_flying is False
+
+    async def test_active_schedule_prefers_crewed_and_pilot_matched_schedules(self) -> None:
+        """Crewed schedules take precedence over earlier unassigned Scheduled entries."""
+        aircraft_list = [
+            {
+                "id": "ac-ape",
+                "registration": "A7-APE",
+                "aircraftId": "liv-a35k",
+                "state": 0,
+            }
+        ]
+        v3_positions = {
+            "ac-ape": {
+                "aircraftId": "ac-ape",
+                "latitude": 25.2841,
+                "longitude": 51.6083,
+                "altitude": 31.0,
+                "isOnGround": True,
+            }
+        }
+        schedules = {
+            "ac-ape": [
+                {
+                    "id": "sched-unassigned-1",
+                    "callsign": "QRV861",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "LFPG",
+                    "status": 1,
+                    "crew": [],
+                },
+                {
+                    "id": "sched-crewed-jack",
+                    "callsign": "QRV357",
+                    "originIcao": "LFPG",
+                    "destinationIcao": "OTHH",
+                    "status": 1,
+                    "crew": [{"userId": "pilot-jack", "username": "Jack1107"}],
+                },
+                {
+                    "id": "sched-unassigned-2",
+                    "callsign": "QRV157",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "LFPG",
+                    "status": 1,
+                    "crew": [],
+                },
+            ]
+        }
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=[],
+            schedules_by_aircraft=schedules,
+            v3_positions_by_aircraft=v3_positions,
+        )
+        ape = snapshot.aircraft[0]
+        assert ape.active_schedule is not None
+        assert ape.active_schedule.id == "sched-crewed-jack"
+        assert ape.active_schedule.callsign == "QRV357"
+        assert ape.pilot is not None
+        assert ape.pilot.user_id == "pilot-jack"
