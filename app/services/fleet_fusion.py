@@ -811,7 +811,26 @@ def _build_pilot_metadata(
 
 _INACTIVE_SCHEDULE_STATUSES = frozenset({"9", "11", "CANCELLED", "ARRIVED", "COMPLETED"})
 _ACTIVE_SCHEDULE_STATUSES = frozenset(
-    {"2", "3", "4", "6", "7", "8", "10", "BOARDING", "BOARDED", "TAXIINGTORUNWAY", "IN_FLIGHT", "INFLIGHT", "ACTIVE", "DIVERTED", "DELAYED", "TAXIINGTOPARKING"}
+    {
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "10",
+        "BOARDING",
+        "BOARDED",
+        "TAXIINGTORUNWAY",
+        "TAKEOFF",
+        "IN_FLIGHT",
+        "INFLIGHT",
+        "ACTIVE",
+        "DIVERTED",
+        "DELAYED",
+        "TAXIINGTOPARKING",
+    }
 )
 _SCHEDULE_STATUS_MAP: dict[str, str] = {
     "0": "Unknown",
@@ -819,6 +838,7 @@ _SCHEDULE_STATUS_MAP: dict[str, str] = {
     "2": "Boarding",
     "3": "Boarded",
     "4": "TaxiingToRunway",
+    "5": "Takeoff",
     "6": "InFlight",
     "7": "Diverted",
     "8": "Delayed",
