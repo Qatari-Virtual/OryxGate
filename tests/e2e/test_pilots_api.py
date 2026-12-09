@@ -278,8 +278,8 @@ class TestPilotEndpoints:
         assert r_missing.json()["error"]["code"] == "NOT_FOUND"
 
 
-class TestDatabasePilotProviderIdentify:
-    """Unit tests for _DatabasePilotProvider.identify_pilot SQL escaping."""
+class TestDefaultPilotServiceProviderIdentify:
+    """Unit tests for _DefaultPilotServiceProvider.identify_pilot SQL escaping."""
 
     async def test_identify_pilot_escapes_like_metacharacters(
         self,
@@ -308,7 +308,7 @@ class TestDatabasePilotProviderIdentify:
                 captured_queries.append((query, params))
 
         monkeypatch.setattr(pilots_module, "DatabaseManager", FakeDatabaseManager)
-        provider = pilots_module._DatabasePilotProvider(test_settings)
+        provider = pilots_module._DefaultPilotServiceProvider(settings=test_settings)
 
         result = await provider.identify_pilot(
             ifc_username="john_doe%test!1",
