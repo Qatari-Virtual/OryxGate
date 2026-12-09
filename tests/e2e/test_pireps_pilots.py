@@ -2,7 +2,7 @@
 
 Exercises the full FastAPI -> CrewCenterAPIManager -> httpx stack with ``respx``
 mocking the Crew Center PHP API. Pilot routes (/api/v1/pilots/*) are covered
-in tests/e2e/test_pilots_api.py on PR #78 (TASK-6.3).
+in tests/e2e/test_pilots_api.py.
 """
 
 from typing import Any
@@ -37,7 +37,6 @@ class TestCrewCenterRoutesE2E:
         headers = {"Authorization": "Bearer gw_test_token_alpha"}
 
         with respx.mock(assert_all_called=True) as mock:
-            mock.route(host="testserver").pass_through()
             cc_route = mock.post("https://crew.qatarairwaysvirtual.com/api/pireps").mock(
                 return_value=httpx.Response(
                     200,
@@ -88,7 +87,6 @@ class TestCrewCenterRoutesE2E:
         headers = {"Authorization": "Bearer gw_test_token_alpha"}
 
         with respx.mock(assert_all_called=False) as mock:
-            mock.route(host="testserver").pass_through()
             mock.post("https://crew.qatarairwaysvirtual.com/api/pireps").mock(
                 return_value=httpx.Response(
                     200,
@@ -109,7 +107,6 @@ class TestCrewCenterRoutesE2E:
         assert "cc_test_key_67890" not in str(php_body)
 
         with respx.mock(assert_all_called=False) as mock:
-            mock.route(host="testserver").pass_through()
             mock.post("https://crew.qatarairwaysvirtual.com/api/pireps").mock(
                 side_effect=httpx.ReadTimeout("timed out")
             )
@@ -132,7 +129,6 @@ class TestCrewCenterRoutesE2E:
         headers = {"Authorization": "Bearer gw_test_token_alpha"}
 
         with respx.mock(assert_all_called=True) as mock:
-            mock.route(host="testserver").pass_through()
             cc_route = mock.get("https://crew.qatarairwaysvirtual.com/api/aircraft").mock(
                 return_value=httpx.Response(
                     200,
@@ -174,7 +170,6 @@ class TestCrewCenterRoutesE2E:
         headers = {"Authorization": "Bearer gw_test_token_alpha"}
 
         with respx.mock(assert_all_called=True) as mock:
-            mock.route(host="testserver").pass_through()
             mock.get("https://crew.qatarairwaysvirtual.com/api/aircraft").mock(
                 side_effect=httpx.ConnectError("connection refused for cc_test_key_67890")
             )
