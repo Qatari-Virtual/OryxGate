@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OryxGate — Live Verification Bench (/dev)</title>
+  <style>
+    :root {
+      --bg: #0b1117;
+      --surface: #121a24;
+      --surface-2: #182230;
+      --border: #263447;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--accent);
+    }
+    .badge.ok { color: var(--green); border-color: rgba(34,197,94,.4); }
+    .badge.warn { color: var(--amber); border-color: rgba(245,158,11,.4); }
+    .badge.err { color: var(--red); border-color: rgba(239,68,68,.4); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    input, select, button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    input[type="text"], input[type="password"], input[type="number"] { font-family: var(--mono); }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0ea5e9; border-color: #0ea5e9; color: #04131c; }
+    button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.5); color: #fca5a5; }
+    button.small { padding: 3px 7px; font-size: 11px; }
+    main { padding: 16px 18px; max-width: 1480px; margin: 0 auto; display: grid; gap: 14px; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tab-btn { background: transparent; border: 1px solid transparent; color: var(--muted); }
+    .tab-btn.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .kpi .val { font-size: 20px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .hidden { display: none !important; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    tr:hover td { background: rgba(255,255,255,.02); }
+    .mono { font-family: var(--mono); }
+    a.radar-link { color: var(--accent); text-decoration: none; font-weight: 600; }
+    a.radar-link:hover { text-decoration: underline; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+    .diag-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    pre {
+      margin: 0;
+      padding: 10px;
+      background: #070b10;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      max-height: 320px;
+      overflow: auto;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    .err-box {
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(239,68,68,.12);
+      border: 1px solid rgba(239,68,68,.4);
+      color: #fecaca;
+      margin-bottom: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>OryxGate Verification Bench</span>
+    <span class="badge">DEV ONLY (/dev)</span>
+  </div>
+  <div class="controls">
+    <input id="tokenInput" type="password" placeholder="Bearer GATEWAY_API_TOKEN" size="30" />
+    <button class="small" onclick="toggleToken()">Show</button>
+    <label class="mono" style="font-size:11px;color:var(--muted)">
+      Auto-refresh (&ge;20s):
+      <select id="autoRefreshSelect" onchange="configureAutoRefresh()">
+        <option value="0">Off</option>
+        <option value="20">20s</option>
+        <option value="30">30s</option>
+        <option value="60">60s</option>
+      </select>
+    </label>
+    <button class="small" onclick="runHealth()">Health</button>
+    <button class="small" onclick="runCacheStats()">Cache Stats</button>
+    <button class="small" onclick="runAuthStatus()">IF OAuth</button>
+    <button class="small danger" onclick="runCacheInvalidate()">Invalidate Cache</button>
+  </div>
+</header>
+
+<main>
+  <div class="toolbar">
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="live" onclick="switchTab('live')">Live Fleet</button>
+      <button class="tab-btn" data-tab="stopped" onclick="switchTab('stopped')">Stopped / TOD</button>
+      <button class="tab-btn" data-tab="schedules" onclick="switchTab('schedules')">Schedules</button>
+      <button class="tab-btn" data-tab="events" onclick="switchTab('events')">Fleet Events</button>
+      <button class="tab-btn" data-tab="flights" onclick="switchTab('flights')">Route &amp; Flight Plan</button>
+      <button class="tab-btn" data-tab="claim" onclick="switchTab('claim')">Claim / Release (PR #65)</button>
+    </div>
+    <div class="mono" style="font-size:11px;color:var(--muted)">
+      Cross-check active flights via <span style="color:var(--accent)">https://www.infinitex.app/live?s=&lt;session&gt;&amp;f=&lt;flight_id&gt;</span>
+    </div>
+  </div>
+
+  <!-- TAB: LIVE FLEET -->
+  <section id="tab-live" class="panel">
+    <div class="row">
+      <select id="liveStatusFilter">
+        <option value="">All States</option>
+        <option value="IN_FLIGHT">IN_FLIGHT</option>
+        <option value="STOPPED">STOPPED</option>
+        <option value="ON_GROUND">ON_GROUND</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input id="forceRefreshChk" type="checkbox" /> force_refresh (admin)
+      </label>
+      <button class="primary" onclick="fetchLiveFleet()">Fetch /api/v1/fleet/live</button>
+      <input id="singleRegInput" type="text" placeholder="Reg or UUID (e.g. A7-APA)" size="22" />
+      <button onclick="fetchSingleAircraft()">Lookup Aircraft</button>
+    </div>
+    <div class="kpis" style="margin-bottom:12px">
+      <div class="kpi"><div class="label">Total Aircraft</div><div class="val" id="kpiTotal">-</div></div>
+      <div class="kpi"><div class="label">In Flight</div><div class="val" id="kpiInFlight" style="color:var(--green)">-</div></div>
+      <div class="kpi"><div class="label">Stopped</div><div class="val" id="kpiStopped" style="color:var(--amber)">-</div></div>
+      <div class="kpi"><div class="label">On Ground</div><div class="val" id="kpiGround" style="color:var(--muted)">-</div></div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Reg / ID</th>
+            <th>State</th>
+            <th>Callsign &amp; Schedule</th>
+            <th>Pilot</th>
+            <th>Telemetry (Lat, Lon, Alt, GS, HDG)</th>
+            <th>Stopped / TOD</th>
+            <th>Actions &amp; Live Map</th>
+          </tr>
+        </thead>
+        <tbody id="liveTableBody">
+          <tr><td colspan="7" style="color:var(--muted)">Click "Fetch /api/v1/fleet/live" to load fleet state.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: STOPPED -->
+  <section id="tab-stopped" class="panel hidden">
+    <div class="row">
+      <button class="primary" onclick="fetchStoppedFleet()">Fetch /api/v1/fleet/stopped</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Registration</th>
+            <th>Stopped Since</th>
+            <th>Duration</th>
+            <th>TOD?</th>
+            <th>Last Pilot</th>
+            <th>Schedule</th>
+            <th>Last Telemetry</th>
+          </tr>
+        </thead>
+        <tbody id="stoppedTableBody">
+          <tr><td colspan="7" style="color:var(--muted)">Click "Fetch /api/v1/fleet/stopped" to load stopped aircraft.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: SCHEDULES -->
+  <section id="tab-schedules" class="panel hidden">
+    <div class="row">
+      <input id="schedRegInput" type="text" placeholder="Reg or UUID (optional, e.g. A7-APA)" size="26" />
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input id="schedUnassignedChk" type="checkbox" /> unassigned_only
+      </label>
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input id="schedInactiveChk" type="checkbox" /> include_inactive
+      </label>
+      <button class="primary" onclick="fetchOrgSchedules()">Fetch /api/v1/fleet/schedules</button>
+      <button onclick="fetchAircraftSchedules()">Fetch Aircraft /schedules</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Reg / Aircraft ID</th>
+            <th>Callsign</th>
+            <th>Route</th>
+            <th>Status</th>
+            <th>Assigned?</th>
+            <th>Crew</th>
+            <th>Seq</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="schedulesTableBody">
+          <tr><td colspan="8" style="color:var(--muted)">Click "Fetch /api/v1/fleet/schedules" to load upcoming schedules.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: EVENTS -->
+  <section id="tab-events" class="panel hidden">
+    <div class="row">
+      <select id="eventTypeFilter">
+        <option value="">All Event Types</option>
+        <option value="TAKEOFF">TAKEOFF</option>
+        <option value="LANDING">LANDING</option>
+        <option value="STOPPED_TOD">STOPPED_TOD</option>
+        <option value="RESUMED">RESUMED</option>
+      </select>
+      <input id="eventSinceInput" type="text" placeholder="since (ISO-8601 UTC)" size="24" />
+      <input id="eventLimitInput" type="number" value="50" min="1" max="500" style="width:80px" />
+      <button class="primary" onclick="fetchFleetEvents()">Fetch /api/v1/fleet/events</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Occurred At</th>
+            <th>Type</th>
+            <th>Registration</th>
+            <th>Callsign</th>
+            <th>Pilot</th>
+            <th>Telemetry</th>
+          </tr>
+        </thead>
+        <tbody id="eventsTableBody">
+          <tr><td colspan="6" style="color:var(--muted)">Click "Fetch /api/v1/fleet/events" to load events.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: ROUTE & FLIGHTPLAN -->
+  <section id="tab-flights" class="panel hidden">
+    <div class="row">
+      <input id="flightIdInput" type="text" placeholder="flight_id UUID" size="38" />
+      <input id="sessionIdInput" type="text" placeholder="optional session_id UUID" size="38" />
+      <button class="primary" onclick="fetchFlightRoute()">GET /route</button>
+      <button onclick="fetchFlightPlan()">GET /flightplan</button>
+      <a id="flightRadarLink" class="radar-link hidden" target="_blank" rel="noopener noreferrer">Open on infinitex.app/live &#8599;</a>
+    </div>
+    <div id="flightSummary" class="mono" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Name / Time</th><th>Latitude</th><th>Longitude</th><th>Altitude</th><th>GS / Track</th></tr>
+        </thead>
+        <tbody id="flightTableBody">
+          <tr><td colspan="6" style="color:var(--muted)">Enter a flight_id (or click Route/Plan on a live aircraft) to inspect.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: CLAIM / RELEASE -->
+  <section id="tab-claim" class="panel hidden">
+    <div class="grid-2" style="margin-bottom:10px">
+      <label class="field">registration_or_id *
+        <input id="claimRegInput" type="text" placeholder="A7-APA or UUID" />
+      </label>
+      <label class="field">pilot_if_user_id (required for claim, optional for release)
+        <input id="claimPilotInput" type="text" placeholder="Infinite Flight user UUID" />
+      </label>
+      <label class="field">schedule_id (optional)
+        <input id="claimScheduleInput" type="text" placeholder="Schedule UUID" />
+      </label>
+      <label class="field">callsign (ad-hoc claim)
+        <input id="claimCallsignInput" type="text" placeholder="e.g. QTR101" />
+      </label>
+      <label class="field">origin_icao (ad-hoc claim)
+        <input id="claimOriginInput" type="text" placeholder="e.g. OTHH" />
+      </label>
+      <label class="field">destination_icao (ad-hoc claim)
+        <input id="claimDestInput" type="text" placeholder="e.g. EGLL" />
+      </label>
+      <label class="field">reason (optional release reason)
+        <input id="claimReasonInput" type="text" placeholder="e.g. Pilot released aircraft" />
+      </label>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="submitClaim()">POST /claim</button>
+      <button class="danger" onclick="submitRelease()">POST /release</button>
+    </div>
+  </section>
+
+  <!-- DIAGNOSTICS DRAWER -->
+  <section class="panel">
+    <div class="diag-bar">
+      <span id="diagEndpoint">Ready</span>
+      <span id="diagStatus" class="badge">-</span>
+      <span id="diagLatency" class="badge">0 ms</span>
+      <span id="diagCached" class="badge">cached: -</span>
+      <span id="diagCacheAge" class="badge">age: -</span>
+      <span id="diagReqId" class="badge">request_id: -</span>
+    </div>
+    <div id="diagError" class="err-box hidden"></div>
+    <pre id="diagJson">{}</pre>
+  </section>
+</main>
+
+<script>
+  const LIVE_MAP_BASE = "https://www.infinitex.app/live";
+  const MIN_REFRESH_SECONDS = 20;
+  let refreshTimer = null;
+
+  function buildLiveMapUrl(flightId, sessionId) {
+    const params = new URLSearchParams();
+    if (sessionId) params.set("s", sessionId);
+    if (flightId) params.set("f", flightId);
+    return `${LIVE_MAP_BASE}?${params.toString()}`;
+  }
+
+  const tokenEl = document.getElementById("tokenInput");
+  tokenEl.value = localStorage.getItem("oryxgate_dev_token") || "";
+  tokenEl.addEventListener("input", () => localStorage.setItem("oryxgate_dev_token", tokenEl.value.trim()));
+
+  function toggleToken() {
+    tokenEl.type = tokenEl.type === "password" ? "text" : "password";
+  }
+
+  function esc(val) {
+    return String(val ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll("section[id^='tab-']").forEach(el => el.classList.add("hidden"));
+    document.getElementById("tab-" + name).classList.remove("hidden");
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  }
+
+  function configureAutoRefresh() {
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    const raw = Number(document.getElementById("autoRefreshSelect").value || 0);
+    if (!raw) return;
+    const secs = Math.max(MIN_REFRESH_SECONDS, raw);
+    refreshTimer = setInterval(() => {
+      const active = document.querySelector(".tab-btn.active")?.dataset.tab;
+      if (active === "stopped") fetchStoppedFleet();
+      else if (active === "schedules") fetchOrgSchedules();
+      else if (active === "events") fetchFleetEvents();
+      else fetchLiveFleet();
+    }, secs * 1000);
+  }
+
+  async function apiCall(method, path, body = null) {
+    const headers = { "Accept": "application/json" };
+    const tok = tokenEl.value.trim();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    if (body !== null) headers["Content-Type"] = "application/json";
+
+    const t0 = performance.now();
+    let res, data = null;
+    try {
+      res = await fetch(path, { method, headers, body: body !== null ? JSON.stringify(body) : undefined });
+      data = await res.json().catch(() => null);
+    } catch (err) {
+      updateDiagnostics(method, path, 0, performance.now() - t0, { success: false, error: { code: "NETWORK_ERROR", message: String(err) } });
+      return null;
+    }
+    const elapsed = performance.now() - t0;
+    updateDiagnostics(method, path, res.status, elapsed, data);
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function updateDiagnostics(method, path, status, elapsedMs, payload) {
+    document.getElementById("diagEndpoint").textContent = method + " " + path;
+    const statusEl = document.getElementById("diagStatus");
+    statusEl.textContent = status ? String(status) : "ERR";
+    statusEl.className = "badge " + (status >= 200 && status < 300 ? "ok" : status >= 400 ? "err" : "warn");
+    document.getElementById("diagLatency").textContent = elapsedMs.toFixed(1) + " ms";
+
+    const meta = payload?.meta || {};
+    document.getElementById("diagCached").textContent = "cached: " + (meta.cached ?? "-");
+    document.getElementById("diagCacheAge").textContent = "cache_age_seconds: " + (meta.cache_age_seconds !== undefined && meta.cache_age_seconds !== null ? Number(meta.cache_age_seconds).toFixed(2) + "s" : "-");
+    document.getElementById("diagReqId").textContent = "request_id: " + (meta.request_id || "-");
+
+    const errBox = document.getElementById("diagError");
+    if (payload && payload.success === false && payload.error) {
+      errBox.classList.remove("hidden");
+      errBox.textContent = `[${payload.error.code || "ERROR"}] ${payload.error.message || ""}` + (payload.error.detail ? " — " + JSON.stringify(payload.error.detail) : "");
+    } else {
+      errBox.classList.add("hidden");
+    }
+    document.getElementById("diagJson").textContent = JSON.stringify(payload, null, 2);
+  }
+
+  async function runHealth() { await apiCall("GET", "/api/v1/health"); }
+  async function runCacheStats() { await apiCall("GET", "/api/v1/cache/stats"); }
+  async function runAuthStatus() { await apiCall("GET", "/api/v1/auth/if/status"); }
+  async function runCacheInvalidate() { await apiCall("POST", "/api/v1/cache/invalidate"); }
+
+  async function fetchLiveFleet() {
+    const params = new URLSearchParams();
+    const st = document.getElementById("liveStatusFilter").value;
+    if (st) params.set("status", st);
+    if (document.getElementById("forceRefreshChk").checked) params.set("force_refresh", "true");
+    const qs = params.toString() ? "?" + params.toString() : "";
+    const resp = await apiCall("GET", "/api/v1/fleet/live" + qs);
+    if (!resp?.ok || !resp.data?.data) return;
+    const d = resp.data.data;
+    document.getElementById("kpiTotal").textContent = d.total_aircraft ?? 0;
+    document.getElementById("kpiInFlight").textContent = d.active_flights_count ?? 0;
+    document.getElementById("kpiStopped").textContent = d.stopped_aircraft_count ?? 0;
+    document.getElementById("kpiGround").textContent = d.parked_aircraft_count ?? 0;
+
+    const rows = (d.aircraft || []).map(ac => {
+      const tel = ac.telemetry;
+      const mp = ac.multiplayer || {};
+      const sched = ac.active_schedule;
+      const stClass = ac.state === "IN_FLIGHT" ? "ok" : ac.state === "STOPPED" ? "warn" : "";
+      const fid = mp.flight_id;
+      const sid = mp.session_id || "";
+      const radar = fid ? `<a class="radar-link" href="${esc(buildLiveMapUrl(fid, sid))}" target="_blank" rel="noopener noreferrer">Live Radar &#8599;</a>` : `<span style="color:var(--muted)">No v2 flight</span>`;
+      const routeBtns = fid ? `<button class="small" onclick="openFlight('${esc(fid)}','route','${esc(sid)}')">Route</button> <button class="small" onclick="openFlight('${esc(fid)}','plan','${esc(sid)}')">Plan</button>` : "";
+      const schedBadge = sched ? ` <span class="badge ${sched.is_assigned ? "ok" : "warn"}">${sched.is_assigned ? "Assigned" : "Unassigned"}</span>` : "";
+      const schedStatus = sched?.status ? ` (${esc(sched.status)})` : "";
+      return `<tr>
+        <td><strong class="mono">${esc(ac.registration)}</strong><div class="mono" style="font-size:10px;color:var(--muted)">${esc(ac.aircraft_id)}</div></td>
+        <td><span class="badge ${stClass}">${esc(ac.state)}</span></td>
+        <td class="mono">${esc(mp.callsign || sched?.callsign || "-")}${schedBadge}<div style="font-size:11px;color:var(--muted)">${sched ? esc((sched.origin_icao || "?") + " -> " + (sched.destination_icao || "?")) + schedStatus : ""}</div></td>
+        <td>${ac.pilot ? esc(ac.pilot.username || ac.pilot.user_id) : "-"}</td>
+        <td class="mono">${tel ? `${tel.latitude.toFixed(4)}, ${tel.longitude.toFixed(4)}<br/>${Math.round(tel.altitude)}ft | ${Math.round(tel.ground_speed)}kts | ${Math.round(tel.heading)}&deg;` : "-"}</td>
+        <td class="mono">${ac.is_stopped ? `${esc(ac.stopped_display_time || "")} (TOD: ${ac.stopped_at_tod})` : "-"}</td>
+        <td>
+          ${radar}
+          <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+            <button class="small" onclick="inspectAircraft('${esc(ac.registration)}')">Detail</button>
+            <button class="small" onclick="openAircraftSchedules('${esc(ac.registration)}')">Schedules</button>
+            ${routeBtns}
+            <button class="small" onclick="prefillClaim('${esc(ac.registration)}','${esc(sched?.id || "")}')">Claim/Rel</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+    document.getElementById("liveTableBody").innerHTML = rows || `<tr><td colspan="7" style="color:var(--muted)">No aircraft matched.</td></tr>`;
+  }
+
+  async function fetchSingleAircraft() {
+    const reg = document.getElementById("singleRegInput").value.trim();
+    if (!reg) return;
+    await apiCall("GET", "/api/v1/fleet/aircraft/" + encodeURIComponent(reg));
+  }
+
+  async function inspectAircraft(reg) {
+    document.getElementById("singleRegInput").value = reg;
+    await apiCall("GET", "/api/v1/fleet/aircraft/" + encodeURIComponent(reg));
+  }
+
+  async function fetchStoppedFleet() {
+    const resp = await apiCall("GET", "/api/v1/fleet/stopped");
+    if (!resp?.ok || !resp.data?.data) return;
+    const rows = (resp.data.data.stopped_aircraft || []).map(ac => {
+      const tel = ac.telemetry;
+      return `<tr>
+        <td class="mono"><strong>${esc(ac.registration)}</strong></td>
+        <td class="mono">${esc(ac.stopped_since || "-")}</td>
+        <td class="mono">${esc(ac.stopped_display_time || "-")}</td>
+        <td><span class="badge ${ac.stopped_at_tod ? "warn" : ""}">${ac.stopped_at_tod ? "TOD HOLD" : "NO"}</span></td>
+        <td>${ac.last_pilot ? esc(ac.last_pilot.username || ac.last_pilot.user_id) : "-"}</td>
+        <td class="mono">${ac.active_schedule ? esc(ac.active_schedule.callsign) : "-"}</td>
+        <td class="mono">${tel ? `${tel.latitude.toFixed(4)}, ${tel.longitude.toFixed(4)} @ ${Math.round(tel.altitude)}ft` : "-"}</td>
+      </tr>`;
+    }).join("");
+    document.getElementById("stoppedTableBody").innerHTML = rows || `<tr><td colspan="7" style="color:var(--muted)">No stopped aircraft.</td></tr>`;
+  }
+
+  function _renderSchedules(schedules) {
+    const rows = (schedules || []).map(s => {
+      const crewText = (s.crew || []).map(c => esc(c.username || c.user_id)).join(", ") || "-";
+      const reg = s.registration || s.aircraft_id || "-";
+      return `<tr>
+        <td class="mono"><strong>${esc(reg)}</strong><div style="font-size:10px;color:var(--muted)">${esc(s.aircraft_id || "")}</div></td>
+        <td class="mono"><strong>${esc(s.callsign)}</strong><div style="font-size:10px;color:var(--muted)">${esc(s.id || "")}</div></td>
+        <td class="mono">${esc((s.origin_icao || "?") + " -> " + (s.destination_icao || "?"))}</td>
+        <td><span class="badge">${esc(s.status || "-")}</span></td>
+        <td><span class="badge ${s.is_assigned ? "ok" : "warn"}">${s.is_assigned ? "Assigned" : "Unassigned"}</span></td>
+        <td>${crewText}</td>
+        <td class="mono">${s.sequence ?? "-"}</td>
+        <td><button class="small" onclick="prefillClaim('${esc(s.registration || s.aircraft_id || "")}','${esc(s.id || "")}')">Claim/Rel</button></td>
+      </tr>`;
+    }).join("");
+    document.getElementById("schedulesTableBody").innerHTML = rows || `<tr><td colspan="8" style="color:var(--muted)">No matching schedules.</td></tr>`;
+  }
+
+  async function fetchOrgSchedules() {
+    const params = new URLSearchParams();
+    const reg = document.getElementById("schedRegInput").value.trim();
+    if (reg) params.set("registration_or_id", reg);
+    if (document.getElementById("schedUnassignedChk").checked) params.set("unassigned_only", "true");
+    if (document.getElementById("schedInactiveChk").checked) params.set("include_inactive", "true");
+    const qs = params.toString() ? "?" + params.toString() : "";
+    const resp = await apiCall("GET", "/api/v1/fleet/schedules" + qs);
+    if (!resp?.ok || !resp.data?.data) return;
+    _renderSchedules(resp.data.data.schedules);
+  }
+
+  async function fetchAircraftSchedules() {
+    const reg = document.getElementById("schedRegInput").value.trim();
+    if (!reg) return;
+    const params = new URLSearchParams();
+    if (document.getElementById("schedUnassignedChk").checked) params.set("unassigned_only", "true");
+    if (document.getElementById("schedInactiveChk").checked) params.set("include_inactive", "true");
+    const qs = params.toString() ? "?" + params.toString() : "";
+    const resp = await apiCall("GET", `/api/v1/fleet/aircraft/${encodeURIComponent(reg)}/schedules${qs}`);
+    if (!resp?.ok || !resp.data?.data) return;
+    _renderSchedules(resp.data.data.schedules);
+  }
+
+  function openAircraftSchedules(reg) {
+    document.getElementById("schedRegInput").value = reg;
+    switchTab("schedules");
+    fetchAircraftSchedules();
+  }
+
+  async function fetchFleetEvents() {
+    const params = new URLSearchParams();
+    const et = document.getElementById("eventTypeFilter").value;
+    const since = document.getElementById("eventSinceInput").value.trim();
+    const limit = document.getElementById("eventLimitInput").value;
+    if (et) params.set("event_type", et);
+    if (since) params.set("since", since);
+    if (limit) params.set("limit", limit);
+    const resp = await apiCall("GET", "/api/v1/fleet/events?" + params.toString());
+    if (!resp?.ok || !resp.data?.data) return;
+    const rows = (resp.data.data.events || []).map(ev => `<tr>
+      <td class="mono">${esc(ev.occurred_at)}</td>
+      <td><span class="badge">${esc(ev.event_type)}</span></td>
+      <td class="mono">${esc(ev.registration)}</td>
+      <td class="mono">${esc(ev.callsign || "-")}</td>
+      <td>${ev.pilot ? esc(ev.pilot.username || ev.pilot.user_id) : "-"}</td>
+      <td class="mono">${ev.telemetry ? `${ev.telemetry.latitude.toFixed(4)}, ${ev.telemetry.longitude.toFixed(4)} (${Math.round(ev.telemetry.ground_speed)}kts)` : "-"}</td>
+    </tr>`).join("");
+    document.getElementById("eventsTableBody").innerHTML = rows || `<tr><td colspan="6" style="color:var(--muted)">No events recorded.</td></tr>`;
+  }
+
+  function openFlight(flightId, mode, sessionId = "") {
+    document.getElementById("flightIdInput").value = flightId;
+    document.getElementById("sessionIdInput").value = sessionId || "";
+    switchTab("flights");
+    if (mode === "plan") fetchFlightPlan();
+    else fetchFlightRoute();
+  }
+
+  function updateRadarLink(flightId, sessionId) {
+    const link = document.getElementById("flightRadarLink");
+    if (flightId) {
+      link.href = buildLiveMapUrl(flightId, sessionId);
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+  }
+
+  async function fetchFlightRoute() {
+    const fid = document.getElementById("flightIdInput").value.trim();
+    if (!fid) return;
+    const sid = document.getElementById("sessionIdInput").value.trim();
+    updateRadarLink(fid, sid);
+    const qs = sid ? "?session_id=" + encodeURIComponent(sid) : "";
+    const resp = await apiCall("GET", `/api/v1/flights/${encodeURIComponent(fid)}/route${qs}`);
+    if (!resp?.ok || !resp.data?.data) return;
+    if (resp.data.data.session_id) updateRadarLink(fid, resp.data.data.session_id);
+    const pts = resp.data.data.points || [];
+    document.getElementById("flightSummary").textContent = `Route points: ${pts.length} | Session: ${resp.data.data.session_id || "-"}`;
+    const slice = pts.slice(-25).reverse();
+    document.getElementById("flightTableBody").innerHTML = slice.map((p, i) => `<tr>
+      <td class="mono">${pts.length - i}</td>
+      <td class="mono">${esc(p.date || "-")}</td>
+      <td class="mono">${Number(p.latitude).toFixed(5)}</td>
+      <td class="mono">${Number(p.longitude).toFixed(5)}</td>
+      <td class="mono">${Math.round(p.altitude || 0)} ft</td>
+      <td class="mono">${Math.round(p.ground_speed || 0)} kts / ${Math.round(p.track || 0)}&deg;</td>
+    </tr>`).join("") || `<tr><td colspan="6" style="color:var(--muted)">No breadcrumb points.</td></tr>`;
+  }
+
+  async function fetchFlightPlan() {
+    const fid = document.getElementById("flightIdInput").value.trim();
+    if (!fid) return;
+    const sid = document.getElementById("sessionIdInput").value.trim();
+    updateRadarLink(fid, sid);
+    const qs = sid ? "?session_id=" + encodeURIComponent(sid) : "";
+    const resp = await apiCall("GET", `/api/v1/flights/${encodeURIComponent(fid)}/flightplan${qs}`);
+    if (!resp?.ok || !resp.data?.data) return;
+    if (resp.data.data.session_id) updateRadarLink(fid, resp.data.data.session_id);
+    const items = resp.data.data.items || [];
+    document.getElementById("flightSummary").textContent = `Waypoints: ${(resp.data.data.waypoints || []).join(" -> ")}`;
+    document.getElementById("flightTableBody").innerHTML = items.map((w, i) => `<tr>
+      <td class="mono">${i + 1}</td>
+      <td class="mono">${esc(w.name || w.identifier || "-")}</td>
+      <td class="mono">${w.latitude !== undefined ? Number(w.latitude).toFixed(5) : "-"}</td>
+      <td class="mono">${w.longitude !== undefined ? Number(w.longitude).toFixed(5) : "-"}</td>
+      <td class="mono">${w.altitude ?? "-"}</td>
+      <td class="mono">type ${esc(w.type ?? "-")}</td>
+    </tr>`).join("") || `<tr><td colspan="6" style="color:var(--muted)">No waypoints.</td></tr>`;
+  }
+
+  function prefillClaim(reg, schedId) {
+    document.getElementById("claimRegInput").value = reg;
+    document.getElementById("claimScheduleInput").value = schedId;
+    switchTab("claim");
+  }
+
+  async function submitClaim() {
+    const reg = document.getElementById("claimRegInput").value.trim();
+    const pilot = document.getElementById("claimPilotInput").value.trim();
+    if (!reg || !pilot) return;
+    const body = { pilot_if_user_id: pilot };
+    const sched = document.getElementById("claimScheduleInput").value.trim();
+    const cs = document.getElementById("claimCallsignInput").value.trim();
+    const orig = document.getElementById("claimOriginInput").value.trim();
+    const dest = document.getElementById("claimDestInput").value.trim();
+    if (sched) body.schedule_id = sched;
+    if (cs) body.callsign = cs;
+    if (orig) body.origin_icao = orig;
+    if (dest) body.destination_icao = dest;
+    await apiCall("POST", `/api/v1/fleet/aircraft/${encodeURIComponent(reg)}/claim`, body);
+  }
+
+  async function submitRelease() {
+    const reg = document.getElementById("claimRegInput").value.trim();
+    if (!reg) return;
+    const body = {};
+    const pilot = document.getElementById("claimPilotInput").value.trim();
+    const sched = document.getElementById("claimScheduleInput").value.trim();
+    const reason = document.getElementById("claimReasonInput").value.trim();
+    if (pilot) body.pilot_if_user_id = pilot;
+    if (sched) body.schedule_id = sched;
+    if (reason) body.reason = reason;
+    await apiCall("POST", `/api/v1/fleet/aircraft/${encodeURIComponent(reg)}/release`, body);
+  }
+</script>
+</body>
+</html>
