@@ -181,6 +181,7 @@
       <button class="tab-btn" data-tab="flights" onclick="switchTab('flights')">Route &amp; Flight Plan</button>
       <button class="tab-btn" data-tab="claim" onclick="switchTab('claim')">Claim / Release (PR #65)</button>
       <button class="tab-btn" data-tab="pireps" onclick="switchTab('pireps')">PIREPs</button>
+      <button class="tab-btn" data-tab="pilots" onclick="switchTab('pilots')">Pilots</button>
     </div>
     <div class="mono" style="font-size:11px;color:var(--muted)">
       Cross-check active flights via <span style="color:var(--accent)">https://www.infinitex.app/live?s=&lt;session&gt;&amp;f=&lt;flight_id&gt;</span>
@@ -407,6 +408,34 @@
     </div>
     <div class="row">
       <button class="primary" onclick="submitPirep()">POST /api/v1/pireps</button>
+    </div>
+  </section>
+
+  <!-- TAB: PILOTS -->
+  <section id="tab-pilots" class="panel hidden">
+    <div class="row">
+      <input id="pilotIdentifierInput" type="text" placeholder="pilot_id, discord_id, if_user_id, or callsign (QRV101)" size="42" />
+      <button class="primary" onclick="fetchPilotDetail()">GET /api/v1/pilots/{id}</button>
+    </div>
+    <div class="row">
+      <input id="pilotFlightsUidInput" type="text" placeholder="if_user_id UUID" size="38" />
+      <input id="pilotFlightsSinceInput" type="text" placeholder="since (ISO-8601 UTC)" size="22" />
+      <input id="pilotFlightsLimitInput" type="number" value="20" min="1" max="100" style="width:75px" />
+      <button class="primary" onclick="fetchPilotFlights()">GET /api/v1/pilots/{uid}/flights</button>
+    </div>
+    <div class="grid-2" style="margin-top:10px;margin-bottom:10px">
+      <label class="field">ifc_username
+        <input id="identifyIfcInput" type="text" placeholder="PilotAhmed" />
+      </label>
+      <label class="field">if_user_id
+        <input id="identifyIfUidInput" type="text" placeholder="IF user UUID" />
+      </label>
+      <label class="field">discord_id
+        <input id="identifyDiscordInput" type="text" placeholder="Discord snowflake ID" />
+      </label>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="submitPilotIdentify()">POST /api/v1/pilots/identify</button>
     </div>
   </section>
 
@@ -771,6 +800,34 @@
     const mult = document.getElementById("pirepMultiInput").value.trim();
     if (mult) body.multiplier = mult;
     await apiCall("POST", "/api/v1/pireps", body);
+  }
+
+  async function fetchPilotDetail() {
+    const ident = document.getElementById("pilotIdentifierInput").value.trim();
+    if (!ident) return;
+    await apiCall("GET", `/api/v1/pilots/${encodeURIComponent(ident)}`);
+  }
+
+  async function fetchPilotFlights() {
+    const uid = document.getElementById("pilotFlightsUidInput").value.trim();
+    if (!uid) return;
+    const params = new URLSearchParams();
+    const since = document.getElementById("pilotFlightsSinceInput").value.trim();
+    const limit = document.getElementById("pilotFlightsLimitInput").value;
+    if (since) params.set("since", since);
+    if (limit) params.set("limit", limit);
+    await apiCall("GET", `/api/v1/pilots/${encodeURIComponent(uid)}/flights?${params.toString()}`);
+  }
+
+  async function submitPilotIdentify() {
+    const body = {};
+    const ifc = document.getElementById("identifyIfcInput").value.trim();
+    const uid = document.getElementById("identifyIfUidInput").value.trim();
+    const did = document.getElementById("identifyDiscordInput").value.trim();
+    if (ifc) body.ifc_username = ifc;
+    if (uid) body.if_user_id = uid;
+    if (did) body.discord_id = did;
+    await apiCall("POST", "/api/v1/pilots/identify", body);
   }
 </script>
 </body>
