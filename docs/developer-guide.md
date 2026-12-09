@@ -3,7 +3,7 @@
 This guide is for downstream service developers (Discord bots, Live Radar backends, and dashboards) integrating with **OryxGate**.
 
 > [!NOTE]
-> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, **`GET /api/v1/flights/{flight_id}/flightplan`**, **`POST /api/v1/pireps`**, **`GET /api/v1/pilots/{identifier}`**, **`GET /api/v1/pilots/{if_user_id}/flights`**, and **`POST /api/v1/pilots/identify`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
+> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, **`GET /api/v1/flights/{flight_id}/flightplan`**, **`POST /api/v1/pireps`**, **`GET /api/v1/aircraft/catalog`**, **`GET /api/v1/pilots/{identifier}`**, **`GET /api/v1/pilots/{if_user_id}/flights`**, and **`POST /api/v1/pilots/identify`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
 
 ---
 
@@ -222,6 +222,16 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 
 ---
 
+### `GET /api/v1/aircraft/catalog`
+Returns the cached mapping of aircraft ICAO types and names to Crew Center numeric database IDs (cached for **300 seconds**).
+
+```bash
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/aircraft/catalog"
+```
+
+---
+
 ### `POST /api/v1/pireps`
 Validates and submits a PIREP to the Crew Center PHP API (requires `write` scope; standard `GATEWAY_API_TOKENS` include `write`).
 
@@ -259,7 +269,6 @@ curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 }
 ```
 Returns `422 VALIDATION_ERROR` on invalid fields (e.g. non-4-letter ICAO, invalid `HH:MM` flight time, or invalid `YYYY-MM-DD` date) and `502`/`504` if Crew Center is unreachable or rejects the submission.
-
 ---
 
 ## 3. Error Handling
