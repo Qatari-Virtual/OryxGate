@@ -44,6 +44,15 @@ MIN_USER_FLIGHTS_TTL_SECONDS = 30.0
 router = APIRouter(prefix="/pilots", tags=["Pilots"])
 
 
+def _escape_like(value: str, escape_char: str = "!") -> str:
+    """Escape SQL LIKE metacharacters (%, _, and the escape character itself)."""
+    return (
+        value.replace(escape_char, escape_char * 2)
+        .replace("%", f"{escape_char}%")
+        .replace("_", f"{escape_char}_")
+    )
+
+
 class PilotServiceProvider(Protocol):
     """Protocol for resolving/linking VA pilots in MySQL and fetching IF user flights."""
 
@@ -130,10 +139,11 @@ class _DefaultPilotServiceProvider:
 
             if row is None and ifc_username and ifc_username.strip():
                 uname = ifc_username.strip()
+                escaped_uname = _escape_like(uname)
                 row = await db.fetch_one(
                     "SELECT id, callsign, name, ifc, ifuserid, discordid, status "
-                    "FROM pilots WHERE LOWER(ifc) LIKE LOWER(%s) OR LOWER(name) = LOWER(%s) LIMIT 1",
-                    (f"%/u/{uname}", uname),
+                    "FROM pilots WHERE LOWER(ifc) LIKE LOWER(%s) ESCAPE '!' OR LOWER(name) = LOWER(%s) LIMIT 1",
+                    (f"%/u/{escaped_uname}", uname),
                 )
                 if row is not None:
                     matched_by = "ifc_username"

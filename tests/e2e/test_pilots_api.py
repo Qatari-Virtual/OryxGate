@@ -276,3 +276,49 @@ class TestPilotEndpoints:
         )
         assert r_missing.status_code == 404
         assert r_missing.json()["error"]["code"] == "NOT_FOUND"
+
+
+class TestDatabasePilotProviderIdentify:
+    """Unit tests for _DatabasePilotProvider.identify_pilot SQL escaping."""
+
+    async def test_identify_pilot_escapes_like_metacharacters(
+        self,
+        test_settings: Any,
+        monkeypatch: Any,
+    ) -> None:
+        from app.api.v1 import pilots as pilots_module
+
+        captured_queries: list[tuple[str, tuple[Any, ...]]] = []
+
+        class FakeDatabaseManager:
+            def __init__(self, _settings: Any) -> None:
+                pass
+
+            async def connect(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def fetch_one(self, query: str, params: tuple[Any, ...]) -> dict[str, Any]:
+                captured_queries.append((query, params))
+                return _sample_pilot_row()
+
+            async def execute(self, query: str, params: tuple[Any, ...]) -> None:
+                captured_queries.append((query, params))
+
+        monkeypatch.setattr(pilots_module, "DatabaseManager", FakeDatabaseManager)
+        provider = pilots_module._DatabasePilotProvider(test_settings)
+
+        result = await provider.identify_pilot(
+            ifc_username="john_doe%test!1",
+            if_user_id=None,
+            discord_id=None,
+        )
+        assert result is not None
+        _row, matched_by = result
+        assert matched_by == "ifc_username"
+        assert len(captured_queries) == 1
+        sql, params = captured_queries[0]
+        assert "ESCAPE '!'" in sql
+        assert params == ("%/u/john!_doe!%test!!1", "john_doe%test!1")
