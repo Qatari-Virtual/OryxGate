@@ -604,6 +604,61 @@ Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Con
 ```
 - **Error Responses:**
   - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+
+---
+
+### 3.7. Discord Announcements
+
+> Full cross-service architecture, MySQL schema, and Oryxie sync specification: [`docs/discord-announcements-sync.md`](./discord-announcements-sync.md).
+
+#### `GET /api/v1/announcements`
+Returns synced Discord announcements stored in MySQL (`discord_announcements`) by Oryxie's hourly sync job. Cached in memory for **300 seconds** (5 minutes).
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `feed` (string, optional, default `"announcements"`): Feed identifier (`"announcements"` or `"route_news"`).
+  - `limit` (int, optional, default `25`, `1 <= limit <= 100`): Maximum number of posts to return.
+  - `pinned_only` (bool, optional, default `false`): When `true`, return only pinned posts.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "feed": "announcements",
+    "posts": [
+      {
+        "id": "1304829103849102345",
+        "title": "Infinite Flight LIVE Operations & Fleet Expansion",
+        "body": "As Qatari Virtual continues to grow...",
+        "author": {
+          "name": "Qatari Virtual Executive Team",
+          "avatar": "https://cdn.discordapp.com/avatars/123/abc.png?size=128",
+          "role": "Staff Announcement"
+        },
+        "timestamp": "2026-10-28T14:00:00Z",
+        "editedTimestamp": null,
+        "images": [],
+        "embeds": [],
+        "reactions": [
+          { "emoji": "🇶🇦", "count": 42 }
+        ],
+        "discordUrl": "https://discord.com/channels/123456/789012/1304829103849102345",
+        "pinned": true
+      }
+    ],
+    "total": 1
+  },
+  "meta": {
+    "cached": true,
+    "cache_age_seconds": 12.4,
+    "timestamp": "2026-12-09T09:00:00Z",
+    "request_id": "req_01hxyz999"
+  }
+}
+```
+- **Error Responses:**
+  - `401 Unauthorized`: Missing or invalid Bearer token.
+  - `422 Unprocessable Content`: Invalid `feed` or out-of-range `limit`.
+  - `503 Service Unavailable`: Database unavailable with no stale cache fallback.
   - `422 Unprocessable Entity`: Missing or invalid `pilot_id`.
   - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
 
@@ -668,3 +723,58 @@ Returns the health and validity status of all signed-in organization admin token
 ```
 - **Error Responses:**
   - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+
+---
+
+### 3.7. Discord Announcements
+
+> Full cross-service architecture, MySQL schema, and Oryxie sync specification: [`docs/discord-announcements-sync.md`](./discord-announcements-sync.md).
+
+#### `GET /api/v1/announcements`
+Returns synced Discord announcements stored in MySQL (`discord_announcements`) by Oryxie's hourly sync job. Cached in memory for **300 seconds** (5 minutes).
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `feed` (string, optional, default `"announcements"`): Feed identifier (`"announcements"` or `"route_news"`).
+  - `limit` (int, optional, default `25`, `1 <= limit <= 100`): Maximum number of posts to return.
+  - `pinned_only` (bool, optional, default `false`): When `true`, return only pinned posts.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "feed": "announcements",
+    "posts": [
+      {
+        "id": "1304829103849102345",
+        "title": "Infinite Flight LIVE Operations & Fleet Expansion",
+        "body": "As Qatari Virtual continues to grow...",
+        "author": {
+          "name": "Qatari Virtual Executive Team",
+          "avatar": "https://cdn.discordapp.com/avatars/123/abc.png?size=128",
+          "role": "Staff Announcement"
+        },
+        "timestamp": "2026-10-28T14:00:00Z",
+        "editedTimestamp": null,
+        "images": [],
+        "embeds": [],
+        "reactions": [
+          { "emoji": "🇶🇦", "count": 42 }
+        ],
+        "discordUrl": "https://discord.com/channels/123456/789012/1304829103849102345",
+        "pinned": true
+      }
+    ],
+    "total": 1
+  },
+  "meta": {
+    "cached": true,
+    "cache_age_seconds": 12.4,
+    "timestamp": "2026-12-09T09:00:00Z",
+    "request_id": "req_01hxyz999"
+  }
+}
+```
+- **Error Responses:**
+  - `401 Unauthorized`: Missing or invalid Bearer token.
+  - `422 Unprocessable Content`: Invalid `feed` or out-of-range `limit`.
+  - `503 Service Unavailable`: Database unavailable with no stale cache fallback.
