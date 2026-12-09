@@ -40,6 +40,9 @@ class MultiplayerMetadata(BaseModel):
         default=False, description="Whether aircraft is currently active in a multiplayer session"
     )
     flight_id: str | None = Field(default=None, description="Infinite Flight multiplayer flight UUID")
+    session_id: str | None = Field(
+        default=None, description="Infinite Flight multiplayer session UUID"
+    )
     session_name: str | None = Field(
         default=None, description="Multiplayer server name (e.g. Expert Server)"
     )

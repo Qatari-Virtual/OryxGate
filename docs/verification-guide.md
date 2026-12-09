@@ -146,7 +146,7 @@ To ensure heuristic changes don't introduce regressions, real-world session payl
 ## 6. Developer Verification Web UI (`TASK-7.3` / `GET /dev`)
 
 In addition to `scripts/verify_live.py`, a lightweight, dev-only web interface (`GET /dev`, enabled only when `ENVIRONMENT` is `development`, `dev`, `local`, or `testing`, or when `DEBUG=true`; disabled with `404` in `production`/`staging`) provides an interactive test bench to:
-- **Compare OryxGate vs. `live.infiniteflight.com`:** Inspect fused `/api/v1/fleet/live`, `/stopped`, `/aircraft/{registration_or_id}`, and `/events` side-by-side with direct `https://live.infiniteflight.com/?flightId=<v2_flight_id>` deep-links and `>= 20s` enforced auto-refresh intervals.
+- **Compare OryxGate vs. Live Map:** Inspect fused `/api/v1/fleet/live`, `/stopped`, `/aircraft/{registration_or_id}`, and `/events` side-by-side with direct `https://www.infinitex.app/live?s=<session_id>&f=<flight_id>` deep-links and `>= 20s` enforced auto-refresh intervals.
 - **Inspect Flight Telemetry & Routes:** Query `/api/v1/flights/{flight_id}/route` and `/api/v1/flights/{flight_id}/flightplan` directly from active fleet rows or by UUID.
 - **Test All Actions & Diagnostics End-to-End:** Trigger `claim` / `release` (PR #65), `GET /api/v1/health`, `GET /api/v1/cache/stats`, `POST /api/v1/cache/invalidate`, `force_refresh`, and `GET /api/v1/auth/if/status` with a configured bearer token.
 - **Pinpoint Failures:** Inspect HTTP status codes, latency, `meta.cached`, `meta.cache_age_seconds`, `meta.request_id`, and structured error envelopes cleanly.

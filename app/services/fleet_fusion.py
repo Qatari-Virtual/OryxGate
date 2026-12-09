@@ -906,6 +906,7 @@ def _build_active_state(
         multiplayer=MultiplayerMetadata(
             is_in_multiplayer=True,
             flight_id=_extract_optional_str(flight, "flightId", "id", "flight_id"),
+            session_id=_extract_optional_str(flight, "sessionId", "session_id"),
             session_name=_extract_optional_str(flight, "sessionName", "session_name"),
             callsign=_extract_optional_str(flight, "callsign"),
         ),

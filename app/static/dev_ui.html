@@ -180,7 +180,7 @@
       <button class="tab-btn" data-tab="claim" onclick="switchTab('claim')">Claim / Release (PR #65)</button>
     </div>
     <div class="mono" style="font-size:11px;color:var(--muted)">
-      Cross-check active flights via <span style="color:var(--accent)">https://live.infiniteflight.com/?flightId=&lt;id&gt;</span>
+      Cross-check active flights via <span style="color:var(--accent)">https://www.infinitex.app/live?s=&lt;session&gt;&amp;f=&lt;flight_id&gt;</span>
     </div>
   </div>
 
@@ -291,7 +291,7 @@
       <input id="sessionIdInput" type="text" placeholder="optional session_id UUID" size="38" />
       <button class="primary" onclick="fetchFlightRoute()">GET /route</button>
       <button onclick="fetchFlightPlan()">GET /flightplan</button>
-      <a id="flightRadarLink" class="radar-link hidden" target="_blank" rel="noopener noreferrer">Open on live.infiniteflight.com &#8599;</a>
+      <a id="flightRadarLink" class="radar-link hidden" target="_blank" rel="noopener noreferrer">Open on infinitex.app/live &#8599;</a>
     </div>
     <div id="flightSummary" class="mono" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
     <div style="overflow-x:auto">
@@ -353,9 +353,16 @@
 </main>
 
 <script>
-  const LIVE_MAP_PREFIX = "https://live.infiniteflight.com/?flightId=";
+  const LIVE_MAP_BASE = "https://www.infinitex.app/live";
   const MIN_REFRESH_SECONDS = 20;
   let refreshTimer = null;
+
+  function buildLiveMapUrl(flightId, sessionId) {
+    const params = new URLSearchParams();
+    if (sessionId) params.set("s", sessionId);
+    if (flightId) params.set("f", flightId);
+    return `${LIVE_MAP_BASE}?${params.toString()}`;
+  }
 
   const tokenEl = document.getElementById("tokenInput");
   tokenEl.value = localStorage.getItem("oryxgate_dev_token") || "";
@@ -455,8 +462,9 @@
       const sched = ac.active_schedule;
       const stClass = ac.state === "IN_FLIGHT" ? "ok" : ac.state === "STOPPED" ? "warn" : "";
       const fid = mp.flight_id;
-      const radar = fid ? `<a class="radar-link" href="${LIVE_MAP_PREFIX}${encodeURIComponent(fid)}" target="_blank" rel="noopener noreferrer">Live Radar &#8599;</a>` : `<span style="color:var(--muted)">No v2 flight</span>`;
-      const routeBtns = fid ? `<button class="small" onclick="openFlight('${esc(fid)}','route')">Route</button> <button class="small" onclick="openFlight('${esc(fid)}','plan')">Plan</button>` : "";
+      const sid = mp.session_id || "";
+      const radar = fid ? `<a class="radar-link" href="${esc(buildLiveMapUrl(fid, sid))}" target="_blank" rel="noopener noreferrer">Live Radar &#8599;</a>` : `<span style="color:var(--muted)">No v2 flight</span>`;
+      const routeBtns = fid ? `<button class="small" onclick="openFlight('${esc(fid)}','route','${esc(sid)}')">Route</button> <button class="small" onclick="openFlight('${esc(fid)}','plan','${esc(sid)}')">Plan</button>` : "";
       return `<tr>
         <td><strong class="mono">${esc(ac.registration)}</strong><div class="mono" style="font-size:10px;color:var(--muted)">${esc(ac.aircraft_id)}</div></td>
         <td><span class="badge ${stClass}">${esc(ac.state)}</span></td>
@@ -527,17 +535,18 @@
     document.getElementById("eventsTableBody").innerHTML = rows || `<tr><td colspan="6" style="color:var(--muted)">No events recorded.</td></tr>`;
   }
 
-  function openFlight(flightId, mode) {
+  function openFlight(flightId, mode, sessionId = "") {
     document.getElementById("flightIdInput").value = flightId;
+    document.getElementById("sessionIdInput").value = sessionId || "";
     switchTab("flights");
     if (mode === "plan") fetchFlightPlan();
     else fetchFlightRoute();
   }
 
-  function updateRadarLink(flightId) {
+  function updateRadarLink(flightId, sessionId) {
     const link = document.getElementById("flightRadarLink");
     if (flightId) {
-      link.href = LIVE_MAP_PREFIX + encodeURIComponent(flightId);
+      link.href = buildLiveMapUrl(flightId, sessionId);
       link.classList.remove("hidden");
     } else {
       link.classList.add("hidden");
@@ -547,11 +556,12 @@
   async function fetchFlightRoute() {
     const fid = document.getElementById("flightIdInput").value.trim();
     if (!fid) return;
-    updateRadarLink(fid);
     const sid = document.getElementById("sessionIdInput").value.trim();
+    updateRadarLink(fid, sid);
     const qs = sid ? "?session_id=" + encodeURIComponent(sid) : "";
     const resp = await apiCall("GET", `/api/v1/flights/${encodeURIComponent(fid)}/route${qs}`);
     if (!resp?.ok || !resp.data?.data) return;
+    if (resp.data.data.session_id) updateRadarLink(fid, resp.data.data.session_id);
     const pts = resp.data.data.points || [];
     document.getElementById("flightSummary").textContent = `Route points: ${pts.length} | Session: ${resp.data.data.session_id || "-"}`;
     const slice = pts.slice(-25).reverse();
@@ -568,11 +578,12 @@
   async function fetchFlightPlan() {
     const fid = document.getElementById("flightIdInput").value.trim();
     if (!fid) return;
-    updateRadarLink(fid);
     const sid = document.getElementById("sessionIdInput").value.trim();
+    updateRadarLink(fid, sid);
     const qs = sid ? "?session_id=" + encodeURIComponent(sid) : "";
     const resp = await apiCall("GET", `/api/v1/flights/${encodeURIComponent(fid)}/flightplan${qs}`);
     if (!resp?.ok || !resp.data?.data) return;
+    if (resp.data.data.session_id) updateRadarLink(fid, resp.data.data.session_id);
     const items = resp.data.data.items || [];
     document.getElementById("flightSummary").textContent = `Waypoints: ${(resp.data.data.waypoints || []).join(" -> ")}`;
     document.getElementById("flightTableBody").innerHTML = items.map((w, i) => `<tr>

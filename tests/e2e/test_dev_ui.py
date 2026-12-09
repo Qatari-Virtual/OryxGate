@@ -34,8 +34,8 @@ class TestDevVerificationUI:
         ):
             assert required_path in html
 
-        # Verify live.infiniteflight.com deep-link and diagnostics/cache metadata fields
-        assert "https://live.infiniteflight.com/?flightId=" in html
+        # Verify infinitex.app live map deep-link and diagnostics/cache metadata fields
+        assert "https://www.infinitex.app/live" in html
         assert "cache_age_seconds" in html
         assert "request_id" in html
         # Minimum 20s auto-refresh guardrail

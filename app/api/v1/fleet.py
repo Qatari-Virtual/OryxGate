@@ -375,10 +375,12 @@ def get_fleet_fetcher(
                         )
                         continue
                     for flt in flights_res.value:
-                        if session_name and "sessionName" not in flt and "session_name" not in flt:
-                            candidate_flights.append({**flt, "sessionName": session_name})
-                        else:
-                            candidate_flights.append(flt)
+                        enriched = dict(flt)
+                        if "sessionId" not in enriched and "session_id" not in enriched:
+                            enriched["sessionId"] = session_id
+                        if session_name and "sessionName" not in enriched and "session_name" not in enriched:
+                            enriched["sessionName"] = session_name
+                        candidate_flights.append(enriched)
 
                 service = LiveFleetService()
                 matched_p0, claimed_p0 = service.run_pass_0(
