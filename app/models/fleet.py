@@ -63,6 +63,23 @@ class ScheduleMetadata(BaseModel):
     callsign: str = Field(..., min_length=1, description="Scheduled flight callsign")
     origin_icao: str | None = Field(default=None, description="Departure airport ICAO code")
     destination_icao: str | None = Field(default=None, description="Arrival airport ICAO code")
+    status: str | None = Field(
+        default=None, description="Normalized schedule status (e.g. Scheduled, InFlight)"
+    )
+    is_assigned: bool = Field(
+        default=False, description="Whether at least one crew member is assigned to this schedule"
+    )
+    crew: list[PilotMetadata] = Field(
+        default_factory=list, description="Assigned crew members on this schedule"
+    )
+
+
+class OrganizationScheduleItem(ScheduleMetadata):
+    """Organization schedule item returned by fleet schedule listing endpoints."""
+
+    aircraft_id: str | None = Field(default=None, description="Organization aircraft UUID")
+    registration: str | None = Field(default=None, description="Resolved airframe registration")
+    sequence: int | None = Field(default=None, description="Schedule sequence order")
 
 
 class LiveAircraftState(BaseModel):
