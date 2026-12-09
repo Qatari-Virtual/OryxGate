@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from app.api.v1.aircraft import router as aircraft_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.cache import router as cache_router
 from app.api.v1.fleet import router as fleet_router
@@ -15,6 +16,7 @@ v1_router.include_router(auth_router)
 v1_router.include_router(cache_router)
 v1_router.include_router(fleet_router)
 v1_router.include_router(flights_router)
+v1_router.include_router(aircraft_router)
 v1_router.include_router(pireps_router)
 
 __all__ = ["v1_router"]

@@ -166,6 +166,7 @@
     <button class="small" onclick="runHealth()">Health</button>
     <button class="small" onclick="runCacheStats()">Cache Stats</button>
     <button class="small" onclick="runAuthStatus()">IF OAuth</button>
+    <button class="small" onclick="runAircraftCatalog()">CC Catalog</button>
     <button class="small danger" onclick="runCacheInvalidate()">Invalidate Cache</button>
   </div>
 </header>
@@ -513,6 +514,7 @@
   async function runHealth() { await apiCall("GET", "/api/v1/health"); }
   async function runCacheStats() { await apiCall("GET", "/api/v1/cache/stats"); }
   async function runAuthStatus() { await apiCall("GET", "/api/v1/auth/if/status"); }
+  async function runAircraftCatalog() { await apiCall("GET", "/api/v1/aircraft/catalog"); }
   async function runCacheInvalidate() { await apiCall("POST", "/api/v1/cache/invalidate"); }
 
   async function fetchLiveFleet() {
