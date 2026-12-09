@@ -3,7 +3,7 @@
 This guide is for downstream service developers (Discord bots, Live Radar backends, and dashboards) integrating with **OryxGate**.
 
 > [!NOTE]
-> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, **`GET /api/v1/flights/{flight_id}/flightplan`**, and **`POST /api/v1/pireps`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
+> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, **`GET /api/v1/flights/{flight_id}/flightplan`**, **`POST /api/v1/pireps`**, **`GET /api/v1/pilots/{identifier}`**, **`GET /api/v1/pilots/{if_user_id}/flights`**, and **`POST /api/v1/pilots/identify`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
 
 ---
 
@@ -205,6 +205,19 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 
 curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   "https://oryxgate.qatarivirtual.com/api/v1/flights/<FLIGHT_ID>/flightplan"
+```
+
+---
+
+### `GET /api/v1/pilots/{identifier}`, `GET /api/v1/pilots/{if_user_id}/flights`, & `POST /api/v1/pilots/identify`
+Resolves VA pilots by `pilot_id`, `discord_id`, `if_user_id`, or `callsign` (including live flight state), queries cached IF flight history (`?since=...&limit=...`) for takeoff verification, or links/identifies pilot records (`write` scope).
+
+```bash
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/pilots/QRV101"
+
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/pilots/<IF_USER_ID>/flights?limit=20"
 ```
 
 ---

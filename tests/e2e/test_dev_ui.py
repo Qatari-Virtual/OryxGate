@@ -30,6 +30,8 @@ class TestDevVerificationUI:
             "/route",
             "/flightplan",
             "/api/v1/pireps",
+            "/api/v1/pilots/",
+            "/api/v1/pilots/identify",
             "/api/v1/health",
             "/api/v1/cache/stats",
             "/api/v1/cache/invalidate",

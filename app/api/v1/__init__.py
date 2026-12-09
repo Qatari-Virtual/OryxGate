@@ -7,6 +7,7 @@ from app.api.v1.cache import router as cache_router
 from app.api.v1.fleet import router as fleet_router
 from app.api.v1.flights import router as flights_router
 from app.api.v1.health import router as health_router
+from app.api.v1.pilots import router as pilots_router
 from app.api.v1.pireps import router as pireps_router
 
 v1_router = APIRouter(prefix="/api/v1")
@@ -16,5 +17,6 @@ v1_router.include_router(cache_router)
 v1_router.include_router(fleet_router)
 v1_router.include_router(flights_router)
 v1_router.include_router(pireps_router)
+v1_router.include_router(pilots_router)
 
 __all__ = ["v1_router"]
