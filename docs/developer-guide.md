@@ -3,7 +3,7 @@
 This guide is for downstream service developers (Discord bots, Live Radar backends, and dashboards) integrating with **OryxGate**.
 
 > [!NOTE]
-> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, and **`GET /api/v1/flights/{flight_id}/flightplan`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
+> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, **`GET /api/v1/flights/{flight_id}/flightplan`**, and **`POST /api/v1/pireps`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
 
 ---
 
@@ -206,6 +206,46 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   "https://oryxgate.qatarivirtual.com/api/v1/flights/<FLIGHT_ID>/flightplan"
 ```
+
+---
+
+### `POST /api/v1/pireps`
+Validates and submits a PIREP to the Crew Center PHP API (requires `write` scope; standard `GATEWAY_API_TOKENS` include `write`).
+
+**Example:**
+```bash
+curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "pilot_id": 2,
+    "flight_num": "1234",
+    "departure": "EGLL",
+    "arrival": "OTHH",
+    "flight_time": "06:45",
+    "date": "2026-11-04",
+    "aircraft_id": 6,
+    "fuel_used": 28500.0,
+    "multiplier": "Event"
+  }' \
+  "https://oryxgate.qatarivirtual.com/api/v1/pireps"
+```
+
+**Response Envelope:**
+```json
+{
+  "success": true,
+  "data": {
+    "status": 0,
+    "pirep_id": 14920,
+    "message": "PIREP submitted successfully."
+  },
+  "meta": {
+    "timestamp": "2026-12-09T17:00:00Z",
+    "request_id": "req_01hxyz127"
+  }
+}
+```
+Returns `422 VALIDATION_ERROR` on invalid fields (e.g. non-4-letter ICAO, invalid `HH:MM` flight time, or invalid `YYYY-MM-DD` date) and `502`/`504` if Crew Center is unreachable or rejects the submission.
 
 ---
 

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -171,7 +172,7 @@ async def validation_exception_handler(
     content = build_error_envelope(
         code="VALIDATION_ERROR",
         message="Request validation failed",
-        detail=exc.errors(),
+        detail=jsonable_encoder(exc.errors()),
         request_id=request_id,
     )
     return ORJSONResponse(
@@ -274,6 +275,24 @@ async def if_live_auth_error_handler(
     )
 
 
+async def crew_center_api_error_handler(
+    request: Request,
+    exc: CrewCenterAPIError,
+) -> ORJSONResponse:
+    """Return structured 502/504 JSON error when Crew Center PHP API fails."""
+    status_code = (
+        status.HTTP_504_GATEWAY_TIMEOUT
+        if exc.status_code == 504
+        else status.HTTP_502_BAD_GATEWAY
+    )
+    return _build_upstream_error_response(
+        request=request,
+        status_code=status_code,
+        code=exc.error_code or "CREW_CENTER_ERROR",
+        message=str(exc),
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register all global exception handlers onto the FastAPI application instance."""
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
@@ -281,4 +300,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(IFLiveRateLimitError, if_live_rate_limit_handler)  # type: ignore[arg-type]
     app.add_exception_handler(IFLiveAPIError, if_live_api_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(IFLiveAuthError, if_live_auth_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(CrewCenterAPIError, crew_center_api_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)

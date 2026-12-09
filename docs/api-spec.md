@@ -543,6 +543,15 @@ Submits an approved or pilot-filed PIREP to the Crew Center PHP API.
   "multiplier": "Event"
 }
 ```
+- **Validation Rules:**
+  - `pilot_id`: integer `> 0`
+  - `flight_num`: non-empty string
+  - `departure`, `arrival`: 4-character ICAO airport code (normalized to uppercase, e.g. `EGLL`, `OTHH`)
+  - `flight_time`: `HH:MM` duration string (e.g. `"06:45"`, minutes `00-59`)
+  - `date`: `YYYY-MM-DD` date string
+  - `aircraft_id`: integer `> 0`
+  - `fuel_used`: number `>= 0`
+  - `multiplier`: optional string
 - **Response (200 OK):**
 ```json
 {
@@ -551,9 +560,14 @@ Submits an approved or pilot-filed PIREP to the Crew Center PHP API.
     "status": 0,
     "pirep_id": 14920,
     "message": "PIREP submitted successfully."
+  },
+  "meta": {
+    "timestamp": "2026-11-04T15:30:00Z",
+    "request_id": "req_01hxyz123"
   }
 }
 ```
+- **Error Responses:** `401 Unauthorized`, `403 Forbidden` (read-only token), `422 Unprocessable Content` (`VALIDATION_ERROR`), `502 Bad Gateway` / `504 Gateway Timeout` (Crew Center upstream error).
 
 #### `GET /api/v1/aircraft/catalog`
 Returns mapping of aircraft names and ICAO types to Crew Center database IDs.
