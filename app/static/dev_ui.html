@@ -179,6 +179,7 @@
       <button class="tab-btn" data-tab="events" onclick="switchTab('events')">Fleet Events</button>
       <button class="tab-btn" data-tab="flights" onclick="switchTab('flights')">Route &amp; Flight Plan</button>
       <button class="tab-btn" data-tab="claim" onclick="switchTab('claim')">Claim / Release (PR #65)</button>
+      <button class="tab-btn" data-tab="pireps" onclick="switchTab('pireps')">PIREPs</button>
     </div>
     <div class="mono" style="font-size:11px;color:var(--muted)">
       Cross-check active flights via <span style="color:var(--accent)">https://www.infinitex.app/live?s=&lt;session&gt;&amp;f=&lt;flight_id&gt;</span>
@@ -369,6 +370,42 @@
     <div class="row">
       <button class="primary" onclick="submitClaim()">POST /claim</button>
       <button class="danger" onclick="submitRelease()">POST /release</button>
+    </div>
+  </section>
+
+  <!-- TAB: PIREPS -->
+  <section id="tab-pireps" class="panel hidden">
+    <div class="grid-2" style="margin-bottom:10px">
+      <label class="field">pilot_id (int &gt; 0) *
+        <input id="pirepPilotIdInput" type="number" min="1" placeholder="2" />
+      </label>
+      <label class="field">flight_num *
+        <input id="pirepFlightNumInput" type="text" placeholder="1234" />
+      </label>
+      <label class="field">departure (4-char ICAO) *
+        <input id="pirepDepInput" type="text" maxlength="4" placeholder="EGLL" />
+      </label>
+      <label class="field">arrival (4-char ICAO) *
+        <input id="pirepArrInput" type="text" maxlength="4" placeholder="OTHH" />
+      </label>
+      <label class="field">flight_time (HH:MM) *
+        <input id="pirepTimeInput" type="text" placeholder="06:45" />
+      </label>
+      <label class="field">date (YYYY-MM-DD) *
+        <input id="pirepDateInput" type="text" placeholder="2026-12-09" />
+      </label>
+      <label class="field">aircraft_id (CC int &gt; 0) *
+        <input id="pirepAircraftIdInput" type="number" min="1" placeholder="6" />
+      </label>
+      <label class="field">fuel_used (&gt;= 0) *
+        <input id="pirepFuelInput" type="number" min="0" step="0.1" placeholder="28500.0" />
+      </label>
+      <label class="field">multiplier (optional)
+        <input id="pirepMultiInput" type="text" placeholder="Event" />
+      </label>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="submitPirep()">POST /api/v1/pireps</button>
     </div>
   </section>
 
@@ -716,6 +753,22 @@
     if (sched) body.schedule_id = sched;
     if (reason) body.reason = reason;
     await apiCall("POST", `/api/v1/fleet/aircraft/${encodeURIComponent(reg)}/release`, body);
+  }
+
+  async function submitPirep() {
+    const body = {
+      pilot_id: Number(document.getElementById("pirepPilotIdInput").value),
+      flight_num: document.getElementById("pirepFlightNumInput").value.trim(),
+      departure: document.getElementById("pirepDepInput").value.trim().toUpperCase(),
+      arrival: document.getElementById("pirepArrInput").value.trim().toUpperCase(),
+      flight_time: document.getElementById("pirepTimeInput").value.trim(),
+      date: document.getElementById("pirepDateInput").value.trim(),
+      aircraft_id: Number(document.getElementById("pirepAircraftIdInput").value),
+      fuel_used: Number(document.getElementById("pirepFuelInput").value),
+    };
+    const mult = document.getElementById("pirepMultiInput").value.trim();
+    if (mult) body.multiplier = mult;
+    await apiCall("POST", "/api/v1/pireps", body);
   }
 </script>
 </body>
