@@ -100,7 +100,7 @@ IF_ORGANIZATION_ID=00000000-0000-0000-0000-000000000000
 
 # Crew Center Upstream
 CC_API_KEY=crew_center_api_key_here
-CC_API_BASE_URL=https://crew.qatarairwaysvirtual.com/api
+CC_API_BASE_URL=https://crew.qatarairwaysvirtual.com/api.php
 
 # MySQL Database
 DB_HOST=127.0.0.1

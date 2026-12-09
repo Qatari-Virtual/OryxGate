@@ -218,12 +218,17 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 
 curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   "https://oryxgate.qatarivirtual.com/api/v1/pilots/<IF_USER_ID>/flights?limit=20"
+
+curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"ifc_username": "PilotIFCUsername", "discord_id": "123456789012345678"}' \
+  "https://oryxgate.qatarivirtual.com/api/v1/pilots/identify"
 ```
 
 ---
 
 ### `GET /api/v1/aircraft/catalog`
-Returns the cached mapping of aircraft ICAO types and names to Crew Center numeric database IDs (cached for **300 seconds**).
+Returns the cached mapping of aircraft ICAO types and names to Crew Center numeric database IDs (cached for **300 seconds**). Requires `CC_API_BASE_URL` to point to Flare's `/api.php` entrypoint (e.g. `https://crew.qatarairwaysvirtual.com/api.php`).
 
 ```bash
 curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
@@ -235,7 +240,7 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 ### `POST /api/v1/pireps`
 Validates and submits a PIREP to the Crew Center PHP API (requires `write` scope; standard `GATEWAY_API_TOKENS` include `write`).
 
-**Example:**
+**Example (standard 1x flight):**
 ```bash
 curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   -H "Content-Type: application/json" \
@@ -245,13 +250,16 @@ curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
     "departure": "EGLL",
     "arrival": "OTHH",
     "flight_time": "06:45",
-    "date": "2026-11-04",
-    "aircraft_id": 6,
-    "fuel_used": 28500.0,
-    "multiplier": "Event"
+    "date": "2026-12-09",
+    "aircraft_id": 297,
+    "fuel_used": 28500.0
   }' \
   "https://oryxgate.qatarivirtual.com/api/v1/pireps"
 ```
+
+> [!NOTE]
+> - **`aircraft_id`**: Resolve from `GET /api/v1/aircraft/catalog`. The pilot's rank in Crew Center must be permitted to fly the selected aircraft.
+> - **`multiplier`** *(optional)*: Omit (or set `null`) for standard 1x flights (Crew Center defaults to `"None"`). If provided, it must match a valid Crew Center multiplier code (do not pass `"1x"`, which Crew Center rejects with `400`).
 
 **Response Envelope:**
 ```json
@@ -259,7 +267,7 @@ curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   "success": true,
   "data": {
     "status": 0,
-    "pirep_id": 14920,
+    "pirep_id": null,
     "message": "PIREP submitted successfully."
   },
   "meta": {
@@ -268,7 +276,7 @@ curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
   }
 }
 ```
-Returns `422 VALIDATION_ERROR` on invalid fields (e.g. non-4-letter ICAO, invalid `HH:MM` flight time, or invalid `YYYY-MM-DD` date) and `502`/`504` if Crew Center is unreachable or rejects the submission.
+Returns `422 VALIDATION_ERROR` on invalid fields (e.g. non-4-letter ICAO, invalid `HH:MM` flight time, or invalid `YYYY-MM-DD` date) and `502`/`504` if Crew Center is unreachable or rejects the submission (`UPSTREAM_ERROR` / `CC_PHP_ERROR`).
 ---
 
 ## 3. Error Handling
