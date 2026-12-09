@@ -1505,6 +1505,72 @@ class TestSprint4SuiteAndBenchmark:
         assert by_reg["A7BBA"].is_on_ground is True
         assert by_reg["A7BBA"].is_actively_flying is False
 
+    async def test_stopped_aircraft_not_matched_to_last_pilot_unrelated_flight_in_pass_2(
+        self,
+    ) -> None:
+        """Stopped (state=4) is not matched in Pass 2 even when lastPilotId flies another flight."""
+        aircraft_list = [
+            {
+                "id": "ac-bab",
+                "aircraftId": "liv-77w",
+                "registration": "A7-BAB",
+                "visibility": 1,
+            }
+        ]
+        v3_positions = {
+            "ac-bab": {
+                "id": "ac-bab",
+                "state": 4,
+                "isOnGround": False,
+                "latitude": 15.0,
+                "longitude": 75.0,
+                "altitude": 35000.0,
+                "lastPilotId": "pilot-hunterxx",
+                "lastPilotUsername": "Hunterxx",
+                "updatedAt": "2026-12-08T15:00:00Z",
+            }
+        }
+        schedules = {
+            "ac-bab": [
+                {
+                    "id": "sched-bab",
+                    "callsign": "QRV101",
+                    "originIcao": "WIII",
+                    "destinationIcao": "OTHH",
+                    "status": 1,
+                }
+            ]
+        }
+        candidate_flights = [
+            {
+                "flightId": "flt-ethiopian-234",
+                "userId": "pilot-hunterxx",
+                "username": "Hunterxx",
+                "liveryId": "liv-77w",
+                "callsign": "Ethiopian 234VA Heavy",
+                "latitude": 53.7464,
+                "longitude": -4.9291,
+                "altitude": 16302.0,
+                "speed": 314.0,
+                "heading": 276.0,
+                "sessionName": "Expert",
+            }
+        ]
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=candidate_flights,
+            schedules_by_aircraft=schedules,
+            known_org_member_ids={"pilot-hunterxx"},
+            v3_positions_by_aircraft=v3_positions,
+        )
+
+        assert snapshot.stopped_aircraft_count == 1
+        assert snapshot.active_flights_count == 0
+        bab = snapshot.aircraft[0]
+        assert bab.state == AircraftState.STOPPED
+        assert bab.multiplayer.is_in_multiplayer is False
+
     async def test_active_schedule_prefers_crewed_and_pilot_matched_schedules(self) -> None:
         """Crewed schedules take precedence over earlier unassigned Scheduled entries."""
         aircraft_list = [
@@ -1563,5 +1629,110 @@ class TestSprint4SuiteAndBenchmark:
         assert ape.active_schedule is not None
         assert ape.active_schedule.id == "sched-crewed-jack"
         assert ape.active_schedule.callsign == "QRV357"
+        assert ape.active_schedule.status == "Scheduled"
+        assert ape.active_schedule.is_assigned is True
+        assert [c.user_id for c in ape.active_schedule.crew] == ["pilot-jack"]
+        assert ape.active_schedule.crew[0].username == "Jack1107"
         assert ape.pilot is not None
         assert ape.pilot.user_id == "pilot-jack"
+
+    async def test_active_schedule_unassigned_has_empty_crew_and_is_assigned_false(self) -> None:
+        """Unassigned schedules explicitly expose is_assigned=False and empty crew."""
+        aircraft_list = [
+            {
+                "id": "ac-apa",
+                "registration": "A7-APA",
+                "aircraftId": "liv-a35k",
+                "state": 0,
+            }
+        ]
+        v3_positions = {
+            "ac-apa": {
+                "aircraftId": "ac-apa",
+                "latitude": 25.2841,
+                "longitude": 51.6083,
+                "altitude": 31.0,
+                "isOnGround": True,
+                "lastPilotId": "prev-pilot",
+                "lastPilotUsername": "PrevPilot",
+            }
+        }
+        schedules = {
+            "ac-apa": [
+                {
+                    "id": "sched-unassigned-1",
+                    "callsign": "QRV861",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "LFPG",
+                    "status": 1,
+                    "crew": [],
+                },
+            ]
+        }
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=[],
+            schedules_by_aircraft=schedules,
+            v3_positions_by_aircraft=v3_positions,
+        )
+        apa = snapshot.aircraft[0]
+        assert apa.active_schedule is not None
+        assert apa.active_schedule.id == "sched-unassigned-1"
+        assert apa.active_schedule.status == "Scheduled"
+        assert apa.active_schedule.is_assigned is False
+        assert apa.active_schedule.crew == []
+        # Previous pilot may still appear on parked aircraft telemetry, while schedule is unassigned
+        assert apa.pilot is not None
+        assert apa.pilot.user_id == "prev-pilot"
+
+    async def test_active_schedule_normalizes_and_prioritizes_takeoff_status_5(self) -> None:
+        """ScheduledFlightStatus 5 (Takeoff) normalizes to 'Takeoff' and outranks Scheduled (1)."""
+        aircraft_list = [
+            {
+                "id": "ac-apa",
+                "registration": "A7-APA",
+                "aircraftId": "liv-a35k",
+                "state": 0,
+            }
+        ]
+        v3_positions = {
+            "ac-apa": {
+                "aircraftId": "ac-apa",
+                "latitude": 25.2841,
+                "longitude": 51.6083,
+                "altitude": 31.0,
+                "isOnGround": True,
+            }
+        }
+        schedules = {
+            "ac-apa": [
+                {
+                    "id": "sched-scheduled",
+                    "callsign": "QRV861",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "LFPG",
+                    "status": 1,
+                    "crew": [{"userId": "pilot-1", "username": "PilotOne"}],
+                },
+                {
+                    "id": "sched-takeoff",
+                    "callsign": "QRV357",
+                    "originIcao": "LFPG",
+                    "destinationIcao": "OTHH",
+                    "status": 5,
+                    "crew": [],
+                },
+            ]
+        }
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=[],
+            schedules_by_aircraft=schedules,
+            v3_positions_by_aircraft=v3_positions,
+        )
+        apa = snapshot.aircraft[0]
+        assert apa.active_schedule is not None
+        assert apa.active_schedule.id == "sched-takeoff"
+        assert apa.active_schedule.status == "Takeoff"

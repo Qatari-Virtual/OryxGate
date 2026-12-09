@@ -21,6 +21,7 @@ from app.models.fleet import (
     AircraftTelemetry,
     LiveAircraftState,
     LiveFleetSnapshot,
+    OrganizationScheduleItem,
     PilotMetadata,
     ScheduleMetadata,
 )
@@ -31,6 +32,9 @@ from app.services.fleet_fusion import (
     FleetEventTracker,
     FleetEventType,
     LiveFleetService,
+    extract_schedule_crew,
+    is_inactive_schedule_status,
+    normalize_schedule_status,
 )
 from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
@@ -205,6 +209,23 @@ class FleetEventsResponse(BaseModel):
     meta: ResponseMeta = Field(..., description="Response metadata")
 
 
+class FleetSchedulesData(BaseModel):
+    """Payload data for GET /api/v1/fleet/schedules and /aircraft/{id}/schedules."""
+
+    count: int = Field(..., ge=0, description="Number of returned schedules")
+    schedules: list[OrganizationScheduleItem] = Field(
+        default_factory=list, description="Matching organization schedules"
+    )
+
+
+class FleetSchedulesResponse(BaseModel):
+    """Standard response envelope for fleet schedule listing endpoints."""
+
+    success: bool = Field(default=True, description="Request execution success flag")
+    data: FleetSchedulesData = Field(..., description="Fleet schedules payload")
+    meta: ResponseMeta = Field(..., description="Response metadata and cache status")
+
+
 def _get_fleet_event_tracker(request: Request) -> FleetEventTracker:
     tracker = getattr(request.app.state, "fleet_event_tracker", None)
     if not isinstance(tracker, FleetEventTracker):
@@ -375,10 +396,12 @@ def get_fleet_fetcher(
                         )
                         continue
                     for flt in flights_res.value:
-                        if session_name and "sessionName" not in flt and "session_name" not in flt:
-                            candidate_flights.append({**flt, "sessionName": session_name})
-                        else:
-                            candidate_flights.append(flt)
+                        enriched = dict(flt)
+                        if "sessionId" not in enriched and "session_id" not in enriched:
+                            enriched["sessionId"] = session_id
+                        if session_name and "sessionName" not in enriched and "session_name" not in enriched:
+                            enriched["sessionName"] = session_name
+                        candidate_flights.append(enriched)
 
                 service = LiveFleetService()
                 matched_p0, claimed_p0 = service.run_pass_0(
@@ -521,7 +544,7 @@ async def get_live_fleet(
     )
 
 
-def _build_meta(request: Request, lookup: CacheLookupResult[LiveFleetSnapshot]) -> ResponseMeta:
+def _build_meta(request: Request, lookup: CacheLookupResult[Any]) -> ResponseMeta:
     return ResponseMeta(
         cached=lookup.status in ("hit", "stale"),
         cache_age_seconds=round(lookup.age_seconds, 3),
@@ -1081,4 +1104,285 @@ async def get_fleet_events(
             timestamp=current_iso_timestamp(),
             request_id=get_request_id(request),
         ),
+    )
+
+
+class FleetSchedulesProvider(Protocol):
+    """Provider interface for fetching organization schedules and roster."""
+
+    async def list_schedules(self) -> list[dict[str, Any]]: ...
+
+    async def list_roster(self) -> list[dict[str, Any]]: ...
+
+
+class _DefaultFleetSchedulesProvider:
+    """Default IFLiveClient-backed provider for organization schedules and roster."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        server_token_provider: ServerTokenProvider | None = None,
+        cooldowns: dict[int, float] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._server_token_provider = server_token_provider
+        self._cooldowns = cooldowns
+
+    async def _run_with_client(
+        self,
+        fn: Callable[[IFLiveClient], Awaitable[list[dict[str, Any]]]],
+    ) -> list[dict[str, Any]]:
+        db = DatabaseManager(self._settings)
+        await db.connect()
+        try:
+            tokens_model = IFLiveTokensModel(db)
+            token_manager = TokenManager(
+                tokens_model,
+                client_id=self._settings.if_client_id,
+                client_secret=(
+                    self._settings.if_client_secret.get_secret_value()
+                    if self._settings.if_client_secret is not None
+                    else None
+                ),
+                auth_base_url=self._settings.if_auth_base_url,
+                cooldowns=self._cooldowns,
+            )
+            async with IFLiveClient(
+                token_manager,
+                organization_id=self._settings.if_organization_id,
+                server_token_provider=self._server_token_provider,
+            ) as if_client:
+                return await fn(if_client)
+        finally:
+            await db.close()
+
+    async def list_schedules(self) -> list[dict[str, Any]]:
+        return await self._run_with_client(lambda client: client.list_organization_schedules())
+
+    async def list_roster(self) -> list[dict[str, Any]]:
+        return await self._run_with_client(lambda client: client.list_organization_aircraft())
+
+
+def get_fleet_schedules_provider(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> FleetSchedulesProvider:
+    """FastAPI dependency returning the organization schedules/roster provider."""
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
+    server_token_provider = get_server_token_provider(request, settings)
+    return _DefaultFleetSchedulesProvider(
+        settings=settings,
+        server_token_provider=server_token_provider,
+        cooldowns=cooldowns,
+    )
+
+
+def _extract_schedule_opt_str(record: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        val = record.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _build_organization_schedule_items(
+    schedules_list: list[dict[str, Any]],
+    roster_list: list[dict[str, Any]],
+    *,
+    aircraft_id_filter: str | None = None,
+    unassigned_only: bool = False,
+    include_inactive: bool = False,
+) -> list[OrganizationScheduleItem]:
+    """Normalize and filter raw IF v3 schedules with resolved airframe registrations."""
+    reg_by_id: dict[str, str] = {}
+    for ac in roster_list:
+        if not isinstance(ac, dict):
+            continue
+        ac_id = _extract_schedule_opt_str(ac, "id", "aircraft_id")
+        reg = _extract_schedule_opt_str(ac, "registration")
+        if ac_id and reg:
+            reg_by_id[ac_id] = reg
+
+    items: list[OrganizationScheduleItem] = []
+    for sched in schedules_list:
+        if not isinstance(sched, dict):
+            continue
+        callsign = _extract_schedule_opt_str(sched, "callsign")
+        if not callsign:
+            continue
+
+        ac_id = _extract_schedule_opt_str(sched, "aircraftId", "aircraft_id")
+        if aircraft_id_filter is not None and (
+            ac_id is None or ac_id.lower() != aircraft_id_filter.lower()
+        ):
+            continue
+
+        normalized_status = normalize_schedule_status(sched)
+        if not include_inactive and is_inactive_schedule_status(normalized_status):
+            continue
+
+        crew = extract_schedule_crew(sched)
+        is_assigned = bool(crew)
+        if unassigned_only and is_assigned:
+            continue
+
+        raw_seq = sched.get("sequence")
+        sequence = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+
+        items.append(
+            OrganizationScheduleItem(
+                id=_extract_schedule_opt_str(sched, "id", "scheduleId"),
+                aircraft_id=ac_id,
+                registration=reg_by_id.get(ac_id) if ac_id else None,
+                callsign=callsign,
+                origin_icao=_extract_schedule_opt_str(sched, "originIcao", "origin_icao", "origin"),
+                destination_icao=_extract_schedule_opt_str(
+                    sched, "destinationIcao", "destination_icao", "destination"
+                ),
+                status=normalized_status,
+                is_assigned=is_assigned,
+                crew=crew,
+                sequence=sequence,
+            )
+        )
+    return items
+
+
+def _resolve_aircraft_id_from_roster(
+    roster_list: list[dict[str, Any]],
+    registration_or_id: str,
+) -> str | None:
+    """Resolve an aircraft UUID from the roster by UUID or normalized registration."""
+    raw_query = registration_or_id.strip()
+    raw_query_lower = raw_query.lower()
+    norm_reg = _normalize_reg_lookup(raw_query)
+    for ac in roster_list:
+        if not isinstance(ac, dict):
+            continue
+        ac_id = _extract_schedule_opt_str(ac, "id", "aircraft_id")
+        reg = _extract_schedule_opt_str(ac, "registration")
+        if ac_id and ac_id.lower() == raw_query_lower:
+            return ac_id
+        if reg and _normalize_reg_lookup(reg) == norm_reg:
+            return ac_id
+    return None
+
+
+@router.get(
+    "/schedules",
+    response_model=FleetSchedulesResponse,
+    summary="Organization Schedules",
+    description="Return all upcoming organization schedules from the 60s cache with crew assignment status.",
+)
+async def get_fleet_schedules(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetSchedulesProvider, Depends(get_fleet_schedules_provider)],
+    registration_or_id: Annotated[
+        str | None,
+        Query(description="Optional aircraft registration (e.g. A7-APA) or UUID filter"),
+    ] = None,
+    unassigned_only: Annotated[
+        bool,
+        Query(description="When true, return only schedules with no assigned crew"),
+    ] = False,
+    include_inactive: Annotated[
+        bool,
+        Query(description="When true, include Cancelled, Arrived, and Completed schedules"),
+    ] = False,
+) -> FleetSchedulesResponse:
+    """Return organization schedules from the 60s upstream:v3:schedules cache."""
+    schedules_res = await cache.get_or_fetch(
+        "upstream:v3:schedules",
+        provider.list_schedules,
+        ttl=max(60.0, float(settings.cache_ttl_schedules)),
+    )
+    roster_res = await cache.get_or_fetch(
+        "upstream:v3:roster",
+        provider.list_roster,
+        ttl=max(300.0, float(settings.cache_ttl_roster)),
+    )
+
+    aircraft_id_filter: str | None = None
+    if registration_or_id is not None and registration_or_id.strip():
+        resolved_id = _resolve_aircraft_id_from_roster(roster_res.value, registration_or_id)
+        if resolved_id is None:
+            return FleetSchedulesResponse(
+                success=True,
+                data=FleetSchedulesData(count=0, schedules=[]),
+                meta=_build_meta(request, schedules_res),
+            )
+        aircraft_id_filter = resolved_id
+
+    items = _build_organization_schedule_items(
+        schedules_res.value,
+        roster_res.value,
+        aircraft_id_filter=aircraft_id_filter,
+        unassigned_only=unassigned_only,
+        include_inactive=include_inactive,
+    )
+    return FleetSchedulesResponse(
+        success=True,
+        data=FleetSchedulesData(count=len(items), schedules=items),
+        meta=_build_meta(request, schedules_res),
+    )
+
+
+@router.get(
+    "/aircraft/{registration_or_id}/schedules",
+    response_model=FleetSchedulesResponse,
+    summary="Aircraft Schedules",
+    description="Return all upcoming schedules for a single organization aircraft from the 60s cache.",
+)
+async def get_aircraft_schedules(
+    registration_or_id: str,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetSchedulesProvider, Depends(get_fleet_schedules_provider)],
+    unassigned_only: Annotated[
+        bool,
+        Query(description="When true, return only schedules with no assigned crew"),
+    ] = False,
+    include_inactive: Annotated[
+        bool,
+        Query(description="When true, include Cancelled, Arrived, and Completed schedules"),
+    ] = False,
+) -> FleetSchedulesResponse:
+    """Return all schedules for a single organization aircraft."""
+    roster_res = await cache.get_or_fetch(
+        "upstream:v3:roster",
+        provider.list_roster,
+        ttl=max(300.0, float(settings.cache_ttl_roster)),
+    )
+    aircraft_id = _resolve_aircraft_id_from_roster(roster_res.value, registration_or_id)
+    if aircraft_id is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    schedules_res = await cache.get_or_fetch(
+        "upstream:v3:schedules",
+        provider.list_schedules,
+        ttl=max(60.0, float(settings.cache_ttl_schedules)),
+    )
+    items = _build_organization_schedule_items(
+        schedules_res.value,
+        roster_res.value,
+        aircraft_id_filter=aircraft_id,
+        unassigned_only=unassigned_only,
+        include_inactive=include_inactive,
+    )
+    return FleetSchedulesResponse(
+        success=True,
+        data=FleetSchedulesData(count=len(items), schedules=items),
+        meta=_build_meta(request, schedules_res),
     )

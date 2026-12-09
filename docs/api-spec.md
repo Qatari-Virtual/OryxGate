@@ -153,6 +153,11 @@ Forcefully evicts all in-memory cache entries. Future queries will refetch fresh
 }
 ```
 
+#### `GET /dev` *(Development / Testing Only)*
+Serves the lightweight Developer Verification Web UI HTML page for visually inspecting and exercising all OryxGate endpoints against `live.infiniteflight.com`.
+- **Auth Required:** No (for the HTML shell itself; all API calls triggered from the UI require a Bearer token entered by the developer)
+- **Safety Guardrail:** Enabled only when `ENVIRONMENT` is `development`, `dev`, `local`, or `testing` (or `DEBUG=true`). Returns `404 Not Found` in `production` and `staging`.
+
 ---
 
 ### 3.2. Live Fleet & Telemetry
@@ -206,7 +211,15 @@ Returns the consolidated live snapshot of the entire organization fleet, includi
           "id": "7df...",
           "callsign": "QTR101",
           "origin_icao": "OTHH",
-          "destination_icao": "EGLL"
+          "destination_icao": "EGLL",
+          "status": "InFlight",
+          "is_assigned": true,
+          "crew": [
+            {
+              "user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+              "username": "Ayush"
+            }
+          ]
         }
       }
     ]
@@ -245,7 +258,15 @@ Returns only aircraft that are currently stopped in the air (requiring a pilot i
         "active_schedule": {
           "callsign": "QTR003",
           "origin_icao": "OTHH",
-          "destination_icao": "EGLL"
+          "destination_icao": "EGLL",
+          "status": "InFlight",
+          "is_assigned": true,
+          "crew": [
+            {
+              "user_id": "9e2c...",
+              "username": "PilotAhmed"
+            }
+          ]
         }
       }
     ]
@@ -359,6 +380,71 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
   }
 }
 ```
+
+#### `GET /api/v1/fleet/schedules`
+Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, and `crew`.
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `registration_or_id` (string, optional): Filter schedules to a specific aircraft registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
+  - `unassigned_only` (boolean, optional, default `false`): When `true`, return only schedules with no assigned crew (`is_assigned == false`).
+  - `include_inactive` (boolean, optional, default `false`): When `true`, include inactive schedules (`Cancelled`, `Arrived`, `Completed`).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "count": 2,
+    "schedules": [
+      {
+        "id": "7df12345-0000-0000-0000-000000000001",
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "callsign": "QRV861",
+        "origin_icao": "OTHH",
+        "destination_icao": "LFPG",
+        "status": "Scheduled",
+        "is_assigned": false,
+        "crew": [],
+        "sequence": 1
+      },
+      {
+        "id": "52833dd9-0dd7-46f2-810f-7b53c757d9a0",
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "callsign": "QRV357",
+        "origin_icao": "LFPG",
+        "destination_icao": "OTHH",
+        "status": "Scheduled",
+        "is_assigned": true,
+        "crew": [
+          {
+            "user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+            "username": "Ayush"
+          }
+        ],
+        "sequence": 2
+      }
+    ]
+  },
+  "meta": {
+    "cached": true,
+    "cache_age_seconds": 4.15,
+    "timestamp": "2026-12-09T12:00:00Z",
+    "request_id": "req_01hxyz125"
+  }
+}
+```
+
+#### `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`
+Returns all schedules for a single organization aircraft, backed by the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL) and roster (`upstream:v3:roster`, 300s TTL).
+- **Auth Required:** Yes (`read` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
+- **Query Parameters:**
+  - `unassigned_only` (boolean, optional, default `false`): When `true`, return only unassigned schedules (`is_assigned == false`).
+  - `include_inactive` (boolean, optional, default `false`): When `true`, include inactive schedules (`Cancelled`, `Arrived`, `Completed`).
+- **Response (200 OK):** Same envelope as `GET /api/v1/fleet/schedules`.
+- **Error Responses:** `404 AIRCRAFT_NOT_FOUND` if `registration_or_id` does not match any aircraft in the organization roster.
 
 ---
 

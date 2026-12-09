@@ -107,7 +107,7 @@ Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.
   - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
 - **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
   - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
-  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived` — note there is no `5`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
+  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 5 Takeoff, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
 - **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
   - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
 

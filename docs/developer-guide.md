@@ -3,7 +3,7 @@
 This guide is for downstream service developers (Discord bots, Live Radar backends, and dashboards) integrating with **OryxGate**.
 
 > [!NOTE]
-> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, and **`GET /api/v1/flights/{flight_id}/flightplan`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
+> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/schedules`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, and **`GET /api/v1/flights/{flight_id}/flightplan`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
 
 ---
 
@@ -123,7 +123,53 @@ Returns the consolidated `LiveAircraftState` for a single airframe by registrati
 > [!IMPORTANT]
 > **Persistent Aircraft Behavior (`ON_GROUND`):** In Infinite Flight, persistent organization aircraft remain in multiplayer on the ground (`state: "ON_GROUND"`, `multiplayer.is_in_multiplayer: true`, `ground_speed: 0.0`) after the previous pilot parks and disconnects. A populated `pilot` on an `ON_GROUND` aircraft may therefore be the **previous** pilot who parked it, not an active claim on the next flight.
 >
-> **Primary `active_schedule` Selection:** When an aircraft has multiple upcoming schedules, `active_schedule` prefers active-status schedules (`InFlight`, `Boarding`, etc.) first, then schedules assigned to the matched pilot, then any schedule with assigned crew, and finally unassigned `Scheduled` entries.
+> **Primary `active_schedule` Selection & Crew Status:** When an aircraft has multiple upcoming schedules, `active_schedule` prefers active-status schedules (`InFlight`, `Boarding`, etc.) first, then schedules assigned to the matched pilot, then any schedule with assigned crew, and finally unassigned `Scheduled` entries. `active_schedule` includes `status`, `is_assigned` (`bool`), and `crew` (`[{user_id, username}]`) so consumers can tell immediately whether the schedule is unassigned or claimed.
+
+---
+
+### `GET /api/v1/fleet/schedules` & `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`
+Returns all upcoming organization schedules (or all schedules for a single airframe) from the **60-second** `upstream:v3:schedules` cache, enriched with `registration`, `status`, `is_assigned`, `crew`, and `sequence`.
+
+**Query Parameters:**
+- `registration_or_id` *(optional on `/fleet/schedules`)*: Filter by aircraft registration (e.g. `A7-APA`) or UUID.
+- `unassigned_only` *(optional, default `false`)*: Return only schedules where `is_assigned == false`.
+- `include_inactive` *(optional, default `false`)*: Include `Cancelled`, `Arrived`, and `Completed` schedules.
+
+**Example:**
+```bash
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/fleet/aircraft/A7-APE/schedules?unassigned_only=true"
+```
+
+**Response Envelope:**
+```json
+{
+  "success": true,
+  "data": {
+    "count": 1,
+    "schedules": [
+      {
+        "id": "376bf899-3fdc-4b2e-ad55-9fbee7e7eeb3",
+        "aircraft_id": "1676fb85-f25d-41c1-9647-45839444a323",
+        "registration": "A7-APE",
+        "callsign": "QRV861",
+        "origin_icao": "OTHH",
+        "destination_icao": "LFPG",
+        "status": "Scheduled",
+        "is_assigned": false,
+        "crew": [],
+        "sequence": 1
+      }
+    ]
+  },
+  "meta": {
+    "cached": true,
+    "cache_age_seconds": 12.4,
+    "timestamp": "2026-12-09T16:00:00Z",
+    "request_id": "req_01hxyz126"
+  }
+}
+```
 
 ---
 
