@@ -29,6 +29,7 @@ class TestDevVerificationUI:
             "/api/v1/flights/",
             "/route",
             "/flightplan",
+            "/api/v1/aircraft/catalog",
             "/api/v1/health",
             "/api/v1/cache/stats",
             "/api/v1/cache/invalidate",

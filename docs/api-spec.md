@@ -556,8 +556,8 @@ Submits an approved or pilot-filed PIREP to the Crew Center PHP API.
 ```
 
 #### `GET /api/v1/aircraft/catalog`
-Returns mapping of aircraft names and ICAO types to Crew Center database IDs.
-- **Auth Required:** Yes
+Returns cached mapping of aircraft names and ICAO types to Crew Center database IDs (cached in memory for **300 seconds** / 5 minutes).
+- **Auth Required:** Yes (`read` scope)
 - **Response (200 OK):**
 ```json
 {
@@ -567,9 +567,16 @@ Returns mapping of aircraft names and ICAO types to Crew Center database IDs.
     "A35K": 18,
     "B77W": 2,
     "B789": 7
+  },
+  "meta": {
+    "cached": true,
+    "cache_age_seconds": 12.4,
+    "timestamp": "2026-12-09T17:00:00Z",
+    "request_id": "req_01hxyz128"
   }
 }
 ```
+- **Error Responses:** `401 Unauthorized`, `502 Bad Gateway` / `504 Gateway Timeout` (Crew Center upstream error).
 
 ---
 
