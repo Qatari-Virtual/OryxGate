@@ -3,7 +3,7 @@
 This guide is for downstream service developers (Discord bots, Live Radar backends, and dashboards) integrating with **OryxGate**.
 
 > [!NOTE]
-> **Currently Supported Scope:** Only **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, and **`GET /api/v1/fleet/stopped`** are open for general service integration. Do **not** integrate against `/api/v1/fleet/events` or `POST` endpoints yet, as they are still undergoing testing.
+> **Currently Supported Scope:** **`GET /api/v1/health`**, **`GET /api/v1/fleet/live`**, **`GET /api/v1/fleet/stopped`**, **`GET /api/v1/fleet/aircraft/{registration_or_id}`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/claim`**, **`POST /api/v1/fleet/aircraft/{registration_or_id}/release`**, **`GET /api/v1/flights/{flight_id}/route`**, and **`GET /api/v1/flights/{flight_id}/flightplan`** are verified and ready for integration. (`/api/v1/fleet/events` is still undergoing testing.)
 
 ---
 
@@ -113,6 +113,52 @@ curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
     "request_id": "req_01hxyz124"
   }
 }
+```
+
+---
+
+### `GET /api/v1/fleet/aircraft/{registration_or_id}`
+Returns the consolidated `LiveAircraftState` for a single airframe by registration (e.g. `A7-APE`) or organization aircraft UUID.
+
+> [!IMPORTANT]
+> **Persistent Aircraft Behavior (`ON_GROUND`):** In Infinite Flight, persistent organization aircraft remain in multiplayer on the ground (`state: "ON_GROUND"`, `multiplayer.is_in_multiplayer: true`, `ground_speed: 0.0`) after the previous pilot parks and disconnects. A populated `pilot` on an `ON_GROUND` aircraft may therefore be the **previous** pilot who parked it, not an active claim on the next flight.
+>
+> **Primary `active_schedule` Selection:** When an aircraft has multiple upcoming schedules, `active_schedule` prefers active-status schedules (`InFlight`, `Boarding`, etc.) first, then schedules assigned to the matched pilot, then any schedule with assigned crew, and finally unassigned `Scheduled` entries.
+
+---
+
+### `POST /api/v1/fleet/aircraft/{registration_or_id}/claim` & `/release`
+Assigns (`claim`) or removes (`release`) crew on an organization aircraft's IF v3 schedule (requires `write` scope; standard `GATEWAY_API_TOKENS` include `write`).
+
+- **Claim an existing unassigned schedule** (recommended when a schedule already exists):
+  ```bash
+  curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"pilot_if_user_id": "<IF_USER_UUID>", "schedule_id": "<SCHEDULE_UUID>"}' \
+    "https://oryxgate.qatarivirtual.com/api/v1/fleet/aircraft/A7-APE/claim"
+  ```
+- **Claim with an ad-hoc schedule** (when no `schedule_id` is passed and no active schedule exists): provide `callsign`, `origin_icao`, and `destination_icao`.
+- **`409 Conflict` guards:** Returns `409` if the aircraft is `IN_FLIGHT` or `STOPPED`, or if the target schedule already has crew assigned. (`ON_GROUND` persistent aircraft with a previous parked `pilot` can still be claimed on an unassigned schedule.)
+- **Release:**
+  ```bash
+  curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"pilot_if_user_id": "<IF_USER_UUID>", "schedule_id": "<SCHEDULE_UUID>"}' \
+    "https://oryxgate.qatarivirtual.com/api/v1/fleet/aircraft/A7-APE/release"
+  ```
+  Both `/claim` and `/release` invalidate the fleet and schedule caches immediately.
+
+---
+
+### `GET /api/v1/flights/{flight_id}/route` & `/flightplan`
+Returns breadcrumb route points (`/route`) or filed flight plan waypoints (`/flightplan`) for an active `multiplayer.flight_id` from `/fleet/live` (cached for **60 seconds**).
+
+```bash
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/flights/<FLIGHT_ID>/route"
+
+curl -s -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
+  "https://oryxgate.qatarivirtual.com/api/v1/flights/<FLIGHT_ID>/flightplan"
 ```
 
 ---
