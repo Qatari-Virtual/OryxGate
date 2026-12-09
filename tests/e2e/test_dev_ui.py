@@ -20,8 +20,10 @@ class TestDevVerificationUI:
         for required_path in (
             "/api/v1/fleet/live",
             "/api/v1/fleet/stopped",
+            "/api/v1/fleet/schedules",
             "/api/v1/fleet/events",
             "/api/v1/fleet/aircraft/",
+            "/schedules",
             "/claim",
             "/release",
             "/api/v1/flights/",

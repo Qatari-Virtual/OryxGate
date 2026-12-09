@@ -175,6 +175,7 @@
     <div class="tabs">
       <button class="tab-btn active" data-tab="live" onclick="switchTab('live')">Live Fleet</button>
       <button class="tab-btn" data-tab="stopped" onclick="switchTab('stopped')">Stopped / TOD</button>
+      <button class="tab-btn" data-tab="schedules" onclick="switchTab('schedules')">Schedules</button>
       <button class="tab-btn" data-tab="events" onclick="switchTab('events')">Fleet Events</button>
       <button class="tab-btn" data-tab="flights" onclick="switchTab('flights')">Route &amp; Flight Plan</button>
       <button class="tab-btn" data-tab="claim" onclick="switchTab('claim')">Claim / Release (PR #65)</button>
@@ -246,6 +247,40 @@
         </thead>
         <tbody id="stoppedTableBody">
           <tr><td colspan="7" style="color:var(--muted)">Click "Fetch /api/v1/fleet/stopped" to load stopped aircraft.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: SCHEDULES -->
+  <section id="tab-schedules" class="panel hidden">
+    <div class="row">
+      <input id="schedRegInput" type="text" placeholder="Reg or UUID (optional, e.g. A7-APA)" size="26" />
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input id="schedUnassignedChk" type="checkbox" /> unassigned_only
+      </label>
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input id="schedInactiveChk" type="checkbox" /> include_inactive
+      </label>
+      <button class="primary" onclick="fetchOrgSchedules()">Fetch /api/v1/fleet/schedules</button>
+      <button onclick="fetchAircraftSchedules()">Fetch Aircraft /schedules</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Reg / Aircraft ID</th>
+            <th>Callsign</th>
+            <th>Route</th>
+            <th>Status</th>
+            <th>Assigned?</th>
+            <th>Crew</th>
+            <th>Seq</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="schedulesTableBody">
+          <tr><td colspan="8" style="color:var(--muted)">Click "Fetch /api/v1/fleet/schedules" to load upcoming schedules.</td></tr>
         </tbody>
       </table>
     </div>
@@ -390,6 +425,7 @@
     refreshTimer = setInterval(() => {
       const active = document.querySelector(".tab-btn.active")?.dataset.tab;
       if (active === "stopped") fetchStoppedFleet();
+      else if (active === "schedules") fetchOrgSchedules();
       else if (active === "events") fetchFleetEvents();
       else fetchLiveFleet();
     }, secs * 1000);
@@ -465,10 +501,12 @@
       const sid = mp.session_id || "";
       const radar = fid ? `<a class="radar-link" href="${esc(buildLiveMapUrl(fid, sid))}" target="_blank" rel="noopener noreferrer">Live Radar &#8599;</a>` : `<span style="color:var(--muted)">No v2 flight</span>`;
       const routeBtns = fid ? `<button class="small" onclick="openFlight('${esc(fid)}','route','${esc(sid)}')">Route</button> <button class="small" onclick="openFlight('${esc(fid)}','plan','${esc(sid)}')">Plan</button>` : "";
+      const schedBadge = sched ? ` <span class="badge ${sched.is_assigned ? "ok" : "warn"}">${sched.is_assigned ? "Assigned" : "Unassigned"}</span>` : "";
+      const schedStatus = sched?.status ? ` (${esc(sched.status)})` : "";
       return `<tr>
         <td><strong class="mono">${esc(ac.registration)}</strong><div class="mono" style="font-size:10px;color:var(--muted)">${esc(ac.aircraft_id)}</div></td>
         <td><span class="badge ${stClass}">${esc(ac.state)}</span></td>
-        <td class="mono">${esc(mp.callsign || sched?.callsign || "-")}<div style="font-size:11px;color:var(--muted)">${sched ? esc((sched.origin_icao || "?") + " -> " + (sched.destination_icao || "?")) : ""}</div></td>
+        <td class="mono">${esc(mp.callsign || sched?.callsign || "-")}${schedBadge}<div style="font-size:11px;color:var(--muted)">${sched ? esc((sched.origin_icao || "?") + " -> " + (sched.destination_icao || "?")) + schedStatus : ""}</div></td>
         <td>${ac.pilot ? esc(ac.pilot.username || ac.pilot.user_id) : "-"}</td>
         <td class="mono">${tel ? `${tel.latitude.toFixed(4)}, ${tel.longitude.toFixed(4)}<br/>${Math.round(tel.altitude)}ft | ${Math.round(tel.ground_speed)}kts | ${Math.round(tel.heading)}&deg;` : "-"}</td>
         <td class="mono">${ac.is_stopped ? `${esc(ac.stopped_display_time || "")} (TOD: ${ac.stopped_at_tod})` : "-"}</td>
@@ -476,6 +514,7 @@
           ${radar}
           <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
             <button class="small" onclick="inspectAircraft('${esc(ac.registration)}')">Detail</button>
+            <button class="small" onclick="openAircraftSchedules('${esc(ac.registration)}')">Schedules</button>
             ${routeBtns}
             <button class="small" onclick="prefillClaim('${esc(ac.registration)}','${esc(sched?.id || "")}')">Claim/Rel</button>
           </div>
@@ -512,6 +551,54 @@
       </tr>`;
     }).join("");
     document.getElementById("stoppedTableBody").innerHTML = rows || `<tr><td colspan="7" style="color:var(--muted)">No stopped aircraft.</td></tr>`;
+  }
+
+  function _renderSchedules(schedules) {
+    const rows = (schedules || []).map(s => {
+      const crewText = (s.crew || []).map(c => esc(c.username || c.user_id)).join(", ") || "-";
+      const reg = s.registration || s.aircraft_id || "-";
+      return `<tr>
+        <td class="mono"><strong>${esc(reg)}</strong><div style="font-size:10px;color:var(--muted)">${esc(s.aircraft_id || "")}</div></td>
+        <td class="mono"><strong>${esc(s.callsign)}</strong><div style="font-size:10px;color:var(--muted)">${esc(s.id || "")}</div></td>
+        <td class="mono">${esc((s.origin_icao || "?") + " -> " + (s.destination_icao || "?"))}</td>
+        <td><span class="badge">${esc(s.status || "-")}</span></td>
+        <td><span class="badge ${s.is_assigned ? "ok" : "warn"}">${s.is_assigned ? "Assigned" : "Unassigned"}</span></td>
+        <td>${crewText}</td>
+        <td class="mono">${s.sequence ?? "-"}</td>
+        <td><button class="small" onclick="prefillClaim('${esc(s.registration || s.aircraft_id || "")}','${esc(s.id || "")}')">Claim/Rel</button></td>
+      </tr>`;
+    }).join("");
+    document.getElementById("schedulesTableBody").innerHTML = rows || `<tr><td colspan="8" style="color:var(--muted)">No matching schedules.</td></tr>`;
+  }
+
+  async function fetchOrgSchedules() {
+    const params = new URLSearchParams();
+    const reg = document.getElementById("schedRegInput").value.trim();
+    if (reg) params.set("registration_or_id", reg);
+    if (document.getElementById("schedUnassignedChk").checked) params.set("unassigned_only", "true");
+    if (document.getElementById("schedInactiveChk").checked) params.set("include_inactive", "true");
+    const qs = params.toString() ? "?" + params.toString() : "";
+    const resp = await apiCall("GET", "/api/v1/fleet/schedules" + qs);
+    if (!resp?.ok || !resp.data?.data) return;
+    _renderSchedules(resp.data.data.schedules);
+  }
+
+  async function fetchAircraftSchedules() {
+    const reg = document.getElementById("schedRegInput").value.trim();
+    if (!reg) return;
+    const params = new URLSearchParams();
+    if (document.getElementById("schedUnassignedChk").checked) params.set("unassigned_only", "true");
+    if (document.getElementById("schedInactiveChk").checked) params.set("include_inactive", "true");
+    const qs = params.toString() ? "?" + params.toString() : "";
+    const resp = await apiCall("GET", `/api/v1/fleet/aircraft/${encodeURIComponent(reg)}/schedules${qs}`);
+    if (!resp?.ok || !resp.data?.data) return;
+    _renderSchedules(resp.data.data.schedules);
+  }
+
+  function openAircraftSchedules(reg) {
+    document.getElementById("schedRegInput").value = reg;
+    switchTab("schedules");
+    fetchAircraftSchedules();
   }
 
   async function fetchFleetEvents() {
