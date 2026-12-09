@@ -121,14 +121,24 @@ class TestMetadataModels:
             callsign="QTR101",
             origin_icao="OTHH",
             destination_icao="EGLL",
+            status="InFlight",
+            is_assigned=True,
+            crew=[PilotMetadata(user_id="pilot-1", username="Ayush")],
         )
         assert sched.id == "7df12345-0000-0000-0000-000000000001"
         assert sched.callsign == "QTR101"
+        assert sched.status == "InFlight"
+        assert sched.is_assigned is True
+        assert len(sched.crew) == 1
+        assert sched.crew[0].user_id == "pilot-1"
 
         minimal = ScheduleMetadata(callsign="QTR003")
         assert minimal.id is None
         assert minimal.origin_icao is None
         assert minimal.destination_icao is None
+        assert minimal.status is None
+        assert minimal.is_assigned is False
+        assert minimal.crew == []
 
     def test_schedule_metadata_empty_callsign_raises(self) -> None:
         with pytest.raises(ValidationError):

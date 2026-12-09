@@ -811,23 +811,100 @@ def _build_pilot_metadata(
 
 _INACTIVE_SCHEDULE_STATUSES = frozenset({"9", "11", "CANCELLED", "ARRIVED", "COMPLETED"})
 _ACTIVE_SCHEDULE_STATUSES = frozenset(
-    {"2", "3", "4", "6", "7", "8", "10", "BOARDING", "BOARDED", "TAXIINGTORUNWAY", "IN_FLIGHT", "INFLIGHT", "ACTIVE", "DIVERTED", "DELAYED", "TAXIINGTOPARKING"}
+    {
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "10",
+        "BOARDING",
+        "BOARDED",
+        "TAXIINGTORUNWAY",
+        "TAKEOFF",
+        "IN_FLIGHT",
+        "INFLIGHT",
+        "ACTIVE",
+        "DIVERTED",
+        "DELAYED",
+        "TAXIINGTOPARKING",
+    }
 )
+_SCHEDULE_STATUS_MAP: dict[str, str] = {
+    "0": "Unknown",
+    "1": "Scheduled",
+    "2": "Boarding",
+    "3": "Boarded",
+    "4": "TaxiingToRunway",
+    "5": "Takeoff",
+    "6": "InFlight",
+    "7": "Diverted",
+    "8": "Delayed",
+    "9": "Cancelled",
+    "10": "TaxiingToParking",
+    "11": "Arrived",
+}
+
+
+def normalize_schedule_status(sched: Mapping[str, Any]) -> str | None:
+    """Normalize an IF v3 schedule status code or string to a human-readable string."""
+    raw_val = sched.get("status") if sched.get("status") is not None else sched.get("state")
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    return _SCHEDULE_STATUS_MAP.get(text, text)
+
+
+def is_inactive_schedule_status(status: str | None) -> bool:
+    """Return True if the normalized schedule status represents a terminal/inactive state."""
+    if status is None:
+        return False
+    return status.strip().upper() in _INACTIVE_SCHEDULE_STATUSES
+
+
+def extract_schedule_crew(sched: Mapping[str, Any]) -> list[PilotMetadata]:
+    """Extract ordered, deduplicated PilotMetadata crew members from a schedule record."""
+    crew: list[PilotMetadata] = []
+    seen_ids: set[str] = set()
+
+    raw_crew = sched.get("crew")
+    if isinstance(raw_crew, Iterable) and not isinstance(raw_crew, str | bytes):
+        for member in raw_crew:
+            if not isinstance(member, Mapping):
+                continue
+            uid = _extract_optional_str(member, "userId", "pilotId", "user_id", "pilot_id")
+            if uid and uid not in seen_ids:
+                seen_ids.add(uid)
+                crew.append(
+                    PilotMetadata(
+                        user_id=uid,
+                        username=_extract_optional_str(
+                            member, "username", "pilotUsername", "pilot_username"
+                        ),
+                    )
+                )
+
+    if (
+        uid := _extract_optional_str(sched, "pilotId", "userId", "assignedPilotId")
+    ) and uid not in seen_ids:
+        seen_ids.add(uid)
+        crew.append(
+            PilotMetadata(
+                user_id=uid,
+                username=_extract_optional_str(sched, "pilotUsername", "username"),
+            )
+        )
+
+    return crew
 
 
 def _extract_schedule_crew_ids(sched: Mapping[str, Any]) -> set[str]:
     """Return all assigned pilot/crew user IDs on a schedule record."""
-    crew_ids: set[str] = set()
-    if uid := _extract_optional_str(sched, "pilotId", "userId", "assignedPilotId"):
-        crew_ids.add(uid)
-    raw_crew = sched.get("crew")
-    if isinstance(raw_crew, Iterable) and not isinstance(raw_crew, str | bytes):
-        for member in raw_crew:
-            if isinstance(member, Mapping) and (
-                uid := _extract_optional_str(member, "userId", "pilotId")
-            ):
-                crew_ids.add(uid)
-    return crew_ids
+    return {member.user_id for member in extract_schedule_crew(sched)}
 
 
 def _build_schedule_metadata(
@@ -843,19 +920,13 @@ def _build_schedule_metadata(
         callsign = _extract_optional_str(sched, "callsign")
         if not callsign:
             continue
-        raw_status = (
-            str(
-                sched.get("status")
-                if sched.get("status") is not None
-                else sched.get("state") or ""
-            )
-            .strip()
-            .upper()
-        )
-        if raw_status in _INACTIVE_SCHEDULE_STATUSES:
+        normalized_status = normalize_schedule_status(sched)
+        if is_inactive_schedule_status(normalized_status):
             continue
+        raw_status = (normalized_status or "").strip().upper()
 
-        crew_ids = _extract_schedule_crew_ids(sched)
+        crew = extract_schedule_crew(sched)
+        crew_ids = {member.user_id for member in crew}
         rank = (
             raw_status in _ACTIVE_SCHEDULE_STATUSES,
             pilot_user_id is not None and pilot_user_id in crew_ids,
@@ -870,6 +941,9 @@ def _build_schedule_metadata(
                 destination_icao=_extract_optional_str(
                     sched, "destinationIcao", "destination_icao", "destination"
                 ),
+                status=normalized_status,
+                is_assigned=bool(crew),
+                crew=crew,
             )
             if rank == (True, True, True):
                 return best_meta
