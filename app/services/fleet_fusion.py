@@ -616,6 +616,9 @@ class LiveFleetService:
             duration_seconds = max(0.0, (now_utc - stopped_since).total_seconds())
             display_time = _format_stopped_duration(duration_seconds)
 
+            pilot_meta = _build_pilot_metadata(v3_pos, ac_schedules) or _build_pilot_metadata(
+                aircraft, ac_schedules
+            )
             return LiveAircraftState(
                 aircraft_id=aircraft_id,
                 registration=registration,
@@ -626,9 +629,11 @@ class LiveFleetService:
                 is_actively_flying=False,
                 telemetry=telemetry,
                 multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
-                pilot=_build_pilot_metadata(v3_pos, ac_schedules)
-                or _build_pilot_metadata(aircraft, ac_schedules),
-                active_schedule=_build_schedule_metadata(ac_schedules),
+                pilot=pilot_meta,
+                active_schedule=_build_schedule_metadata(
+                    ac_schedules,
+                    pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
+                ),
                 stopped_at_tod=stopped_at_tod,
                 stopped_since=stopped_since,
                 stopped_duration_seconds=duration_seconds,
@@ -810,31 +815,66 @@ _ACTIVE_SCHEDULE_STATUSES = frozenset(
 )
 
 
+def _extract_schedule_crew_ids(sched: Mapping[str, Any]) -> set[str]:
+    """Return all assigned pilot/crew user IDs on a schedule record."""
+    crew_ids: set[str] = set()
+    if uid := _extract_optional_str(sched, "pilotId", "userId", "assignedPilotId"):
+        crew_ids.add(uid)
+    raw_crew = sched.get("crew")
+    if isinstance(raw_crew, Iterable) and not isinstance(raw_crew, str | bytes):
+        for member in raw_crew:
+            if isinstance(member, Mapping) and (
+                uid := _extract_optional_str(member, "userId", "pilotId")
+            ):
+                crew_ids.add(uid)
+    return crew_ids
+
+
 def _build_schedule_metadata(
     schedules: Sequence[Mapping[str, Any]],
+    *,
+    pilot_user_id: str | None = None,
 ) -> ScheduleMetadata | None:
-    """Extract primary ScheduleMetadata, preferring active schedules and skipping cancelled/arrived."""
-    fallback: ScheduleMetadata | None = None
+    """Extract primary ScheduleMetadata, preferring active, pilot-matched, and crewed schedules."""
+    best_rank: tuple[bool, bool, bool] | None = None
+    best_meta: ScheduleMetadata | None = None
+
     for sched in schedules:
         callsign = _extract_optional_str(sched, "callsign")
         if not callsign:
             continue
-        raw_status = str(sched.get("status") if sched.get("status") is not None else sched.get("state") or "").strip().upper()
+        raw_status = (
+            str(
+                sched.get("status")
+                if sched.get("status") is not None
+                else sched.get("state") or ""
+            )
+            .strip()
+            .upper()
+        )
         if raw_status in _INACTIVE_SCHEDULE_STATUSES:
             continue
-        meta = ScheduleMetadata(
-            id=_extract_optional_str(sched, "id", "scheduleId"),
-            callsign=callsign,
-            origin_icao=_extract_optional_str(sched, "originIcao", "origin_icao", "origin"),
-            destination_icao=_extract_optional_str(
-                sched, "destinationIcao", "destination_icao", "destination"
-            ),
+
+        crew_ids = _extract_schedule_crew_ids(sched)
+        rank = (
+            raw_status in _ACTIVE_SCHEDULE_STATUSES,
+            pilot_user_id is not None and pilot_user_id in crew_ids,
+            bool(crew_ids),
         )
-        if raw_status in _ACTIVE_SCHEDULE_STATUSES:
-            return meta
-        if fallback is None:
-            fallback = meta
-    return fallback
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_meta = ScheduleMetadata(
+                id=_extract_optional_str(sched, "id", "scheduleId"),
+                callsign=callsign,
+                origin_icao=_extract_optional_str(sched, "originIcao", "origin_icao", "origin"),
+                destination_icao=_extract_optional_str(
+                    sched, "destinationIcao", "destination_icao", "destination"
+                ),
+            )
+            if rank == (True, True, True):
+                return best_meta
+
+    return best_meta
 
 
 def _build_active_state(
@@ -847,6 +887,11 @@ def _build_active_state(
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
     is_airborne = _is_flight_airborne(flight, v3_pos=v3_pos)
+    pilot_meta = (
+        _build_pilot_metadata(flight, schedules)
+        or (_build_pilot_metadata(v3_pos, schedules) if v3_pos is not None else None)
+        or _build_pilot_metadata(aircraft)
+    )
     return LiveAircraftState(
         aircraft_id=aircraft_id,
         registration=registration,
@@ -864,10 +909,11 @@ def _build_active_state(
             session_name=_extract_optional_str(flight, "sessionName", "session_name"),
             callsign=_extract_optional_str(flight, "callsign"),
         ),
-        pilot=_build_pilot_metadata(flight, schedules)
-        or (_build_pilot_metadata(v3_pos, schedules) if v3_pos is not None else None)
-        or _build_pilot_metadata(aircraft),
-        active_schedule=_build_schedule_metadata(schedules),
+        pilot=pilot_meta,
+        active_schedule=_build_schedule_metadata(
+            schedules,
+            pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
+        ),
     )
 
 
@@ -879,6 +925,9 @@ def _build_parked_state(
 ) -> LiveAircraftState:
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
+    pilot_meta = _build_pilot_metadata(v3_pos, schedules) or _build_pilot_metadata(
+        aircraft, schedules
+    )
     return LiveAircraftState(
         aircraft_id=aircraft_id,
         registration=registration,
@@ -891,9 +940,11 @@ def _build_parked_state(
         is_actively_flying=False,
         telemetry=_extract_telemetry(v3_pos, zero_motion=True),
         multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
-        pilot=_build_pilot_metadata(v3_pos, schedules)
-        or _build_pilot_metadata(aircraft, schedules),
-        active_schedule=_build_schedule_metadata(schedules),
+        pilot=pilot_meta,
+        active_schedule=_build_schedule_metadata(
+            schedules,
+            pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
+        ),
     )
 
 

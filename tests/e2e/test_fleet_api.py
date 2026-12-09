@@ -1121,6 +1121,101 @@ class TestAircraftClaimAndReleaseEndpoints:
             ("7df12345-0000-0000-0000-000000000001", "2d65f573-0ceb-4139-bf8c-4ae039367468")
         ]
 
+    async def test_claim_allows_parked_persistent_aircraft_with_previous_pilot(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """ON_GROUND persistent aircraft with previous pilot can claim an unassigned schedule."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        assigned_calls: list[tuple[str, str]] = []
+        parked_with_prev_pilot = LiveAircraftState(
+            aircraft_id="1676fb85-f25d-41c1-9647-45839444a323",
+            registration="A7-APE",
+            state=AircraftState.ON_GROUND,
+            is_on_ground=True,
+            is_stopped=False,
+            is_actively_flying=False,
+            multiplayer=MultiplayerMetadata(
+                is_in_multiplayer=True,
+                flight_id="1676fb85-f25d-41c1-9647-45839444a323",
+                session_name="Expert",
+                callsign="Qatari 081VA Super",
+            ),
+            pilot=PilotMetadata(
+                user_id="ee623f21-321d-4b8c-aaa8-db9b23df3e40",
+                username="Santiago_Mendoza",
+            ),
+            active_schedule=ScheduleMetadata(
+                id="52833dd9-0dd7-46f2-810f-7b53c757d9a0",
+                callsign="QRV357",
+                origin_icao="LFPG",
+                destination_icao="OTHH",
+            ),
+        )
+
+        class ParkedClaimProvider:
+            async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None:
+                if registration_or_id.upper() == "A7-APE":
+                    return parked_with_prev_pilot
+                return None
+
+            async def get_schedule_crew(
+                self, aircraft_id: str, schedule_id: str
+            ) -> set[str] | None:
+                if schedule_id == "376bf899-3fdc-4b2e-ad55-9fbee7e7eeb3":
+                    return set()
+                if schedule_id == "52833dd9-0dd7-46f2-810f-7b53c757d9a0":
+                    return {"jack-uuid"}
+                return None
+
+            async def create_schedule(
+                self,
+                aircraft_id: str,
+                *,
+                callsign: str,
+                origin_icao: str,
+                destination_icao: str,
+            ) -> str:
+                return "sched-unused"
+
+            async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+                assigned_calls.append((schedule_id, pilot_if_user_id))
+
+            async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+                pass
+
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: ParkedClaimProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # Claiming the unassigned schedule QRV861 succeeds despite previous parked pilot
+        ok_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APE/claim",
+            headers=headers,
+            json={
+                "pilot_if_user_id": "6f747720-12ca-4a80-b699-80aca07b7159",
+                "schedule_id": "376bf899-3fdc-4b2e-ad55-9fbee7e7eeb3",
+            },
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["data"]["status"] == "CLAIMED"
+        assert assigned_calls == [
+            ("376bf899-3fdc-4b2e-ad55-9fbee7e7eeb3", "6f747720-12ca-4a80-b699-80aca07b7159")
+        ]
+
+        # Claiming Jack's already-assigned schedule QRV357 still returns 409
+        conflict_resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APE/claim",
+            headers=headers,
+            json={
+                "pilot_if_user_id": "6f747720-12ca-4a80-b699-80aca07b7159",
+                "schedule_id": "52833dd9-0dd7-46f2-810f-7b53c757d9a0",
+            },
+        )
+        assert conflict_resp.status_code == 409
+        assert conflict_resp.json()["error"]["code"] == "CONFLICT"
+
 
 class TestFleetEventsEndpoint:
     """E2E tests for GET /api/v1/fleet/events (TASK-5.7)."""

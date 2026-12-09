@@ -869,9 +869,16 @@ async def _resolve_aircraft_schedule_crew(
     """Resolve schedule ID + assigned crew, verifying ownership on explicit schedule_id."""
     active_crew = {aircraft.pilot.user_id} if aircraft.pilot is not None else set()
     if requested_schedule_id is None:
-        if aircraft.active_schedule is None:
+        if aircraft.active_schedule is None or aircraft.active_schedule.id is None:
             return None, set()
-        return aircraft.active_schedule.id, active_crew
+        crew_ids = await provider.get_schedule_crew(
+            aircraft.aircraft_id, aircraft.active_schedule.id
+        )
+        return aircraft.active_schedule.id, (crew_ids if crew_ids is not None else active_crew)
+
+    crew_ids = await provider.get_schedule_crew(aircraft.aircraft_id, requested_schedule_id)
+    if crew_ids is not None:
+        return requested_schedule_id, crew_ids
 
     if (
         aircraft.active_schedule is not None
@@ -879,16 +886,13 @@ async def _resolve_aircraft_schedule_crew(
     ):
         return requested_schedule_id, active_crew
 
-    crew_ids = await provider.get_schedule_crew(aircraft.aircraft_id, requested_schedule_id)
-    if crew_ids is None:
-        raise HTTPException(
-            status_code=http_status.HTTP_404_NOT_FOUND,
-            detail=(
-                f"Schedule '{requested_schedule_id}' was not found for "
-                f"aircraft '{aircraft.registration}'."
-            ),
-        )
-    return requested_schedule_id, crew_ids
+    raise HTTPException(
+        status_code=http_status.HTTP_404_NOT_FOUND,
+        detail=(
+            f"Schedule '{requested_schedule_id}' was not found for "
+            f"aircraft '{aircraft.registration}'."
+        ),
+    )
 
 
 @router.post(
@@ -913,10 +917,9 @@ async def claim_aircraft(
             detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
         )
 
-    is_already_claimed = (
-        aircraft.state in (AircraftState.IN_FLIGHT, AircraftState.STOPPED)
-        or (aircraft.active_schedule is not None and aircraft.pilot is not None)
-    )
+    # Persistent org aircraft remain ON_GROUND in multiplayer with the previous pilot attached;
+    # only IN_FLIGHT/STOPPED or an assigned schedule crew indicates an active claim.
+    is_already_claimed = aircraft.state in (AircraftState.IN_FLIGHT, AircraftState.STOPPED)
     if is_already_claimed:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
