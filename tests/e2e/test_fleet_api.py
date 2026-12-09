@@ -1444,3 +1444,151 @@ class TestFleetEventsEndpoint:
             )
         )
         assert emitted == []
+
+
+class TestFleetSchedulesEndpoints:
+    """E2E tests for GET /api/v1/fleet/schedules and /api/v1/fleet/aircraft/{id}/schedules."""
+
+    @staticmethod
+    def _build_provider() -> tuple[Any, dict[str, int]]:
+        calls = {"schedules": 0, "roster": 0}
+
+        class MockSchedulesProvider:
+            async def list_schedules(self) -> list[dict[str, Any]]:
+                calls["schedules"] += 1
+                return [
+                    {
+                        "id": "sched-1",
+                        "aircraftId": "ac-apa",
+                        "callsign": "QRV861",
+                        "originIcao": "OTHH",
+                        "destinationIcao": "LFPG",
+                        "status": 1,
+                        "sequence": 1,
+                        "crew": [],
+                    },
+                    {
+                        "id": "sched-2",
+                        "aircraftId": "ac-apa",
+                        "callsign": "QRV357",
+                        "originIcao": "LFPG",
+                        "destinationIcao": "OTHH",
+                        "status": 1,
+                        "sequence": 2,
+                        "crew": [{"userId": "pilot-jack", "username": "Jack1107"}],
+                    },
+                    {
+                        "id": "sched-3",
+                        "aircraftId": "ac-apa",
+                        "callsign": "QRV157",
+                        "originIcao": "OTHH",
+                        "destinationIcao": "EGLL",
+                        "status": 9,  # Cancelled
+                        "sequence": 3,
+                        "crew": [],
+                    },
+                    {
+                        "id": "sched-4",
+                        "aircraftId": "ac-apb",
+                        "callsign": "QRV202",
+                        "originIcao": "OTHH",
+                        "destinationIcao": "OMDB",
+                        "status": 6,  # InFlight
+                        "sequence": 1,
+                        "crew": [{"userId": "pilot-ayush", "username": "Ayush"}],
+                    },
+                ]
+
+            async def list_roster(self) -> list[dict[str, Any]]:
+                calls["roster"] += 1
+                return [
+                    {"id": "ac-apa", "registration": "A7-APA"},
+                    {"id": "ac-apb", "registration": "A7-APB"},
+                ]
+
+        return MockSchedulesProvider(), calls
+
+    async def test_schedules_require_authentication(self, async_client: AsyncClient) -> None:
+        resp1 = await async_client.get("/api/v1/fleet/schedules")
+        assert resp1.status_code == 401
+        resp2 = await async_client.get("/api/v1/fleet/aircraft/A7-APA/schedules")
+        assert resp2.status_code == 401
+
+    async def test_get_org_schedules_and_filters_with_cache(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_schedules_provider
+
+        provider, calls = self._build_provider()
+        test_app.dependency_overrides[get_fleet_schedules_provider] = lambda: provider
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        # Default: active schedules across org (excludes Cancelled sched-3)
+        resp = await async_client.get("/api/v1/fleet/schedules", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["data"]["count"] == 3
+        assert [s["callsign"] for s in body["data"]["schedules"]] == ["QRV861", "QRV357", "QRV202"]
+        assert body["data"]["schedules"][0]["registration"] == "A7-APA"
+        assert body["data"]["schedules"][0]["status"] == "Scheduled"
+        assert body["data"]["schedules"][0]["is_assigned"] is False
+        assert body["data"]["schedules"][0]["crew"] == []
+        assert body["data"]["schedules"][1]["is_assigned"] is True
+        assert body["data"]["schedules"][1]["crew"] == [
+            {"user_id": "pilot-jack", "username": "Jack1107"}
+        ]
+        assert body["meta"]["cached"] is False
+        assert calls["schedules"] == 1
+        assert calls["roster"] == 1
+
+        # Second call hits 60s cache
+        resp_cached = await async_client.get(
+            "/api/v1/fleet/schedules?unassigned_only=true", headers=headers
+        )
+        assert resp_cached.status_code == 200
+        cached_body = resp_cached.json()
+        assert cached_body["data"]["count"] == 1
+        assert cached_body["data"]["schedules"][0]["callsign"] == "QRV861"
+        assert cached_body["meta"]["cached"] is True
+        assert calls["schedules"] == 1
+
+        # Filter by registration (without hyphen) + include_inactive=true
+        resp_filtered = await async_client.get(
+            "/api/v1/fleet/schedules?registration_or_id=a7apa&include_inactive=true",
+            headers=headers,
+        )
+        assert resp_filtered.status_code == 200
+        filtered_body = resp_filtered.json()
+        assert filtered_body["data"]["count"] == 3
+        assert [s["callsign"] for s in filtered_body["data"]["schedules"]] == [
+            "QRV861",
+            "QRV357",
+            "QRV157",
+        ]
+        assert filtered_body["data"]["schedules"][2]["status"] == "Cancelled"
+
+    async def test_get_aircraft_schedules_and_404(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_schedules_provider
+
+        provider, _calls = self._build_provider()
+        test_app.dependency_overrides[get_fleet_schedules_provider] = lambda: provider
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/aircraft/A7-APA/schedules", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["data"]["count"] == 2
+        assert [s["callsign"] for s in body["data"]["schedules"]] == ["QRV861", "QRV357"]
+
+        resp_missing = await async_client.get(
+            "/api/v1/fleet/aircraft/A7-ZZZ/schedules", headers=headers
+        )
+        assert resp_missing.status_code == 404
+        assert resp_missing.json()["error"]["code"] == "NOT_FOUND"

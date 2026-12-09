@@ -6,6 +6,7 @@ from app.models.fleet import (
     LiveAircraftState,
     LiveFleetSnapshot,
     MultiplayerMetadata,
+    OrganizationScheduleItem,
     PilotMetadata,
     ScheduleMetadata,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "LiveFleetSnapshot",
     "MultiplayerMetadata",
     "OAuthTokenRecord",
+    "OrganizationScheduleItem",
     "PilotMetadata",
     "ScheduleMetadata",
     "normalize_utc_datetime",

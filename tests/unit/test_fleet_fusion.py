@@ -1563,5 +1563,59 @@ class TestSprint4SuiteAndBenchmark:
         assert ape.active_schedule is not None
         assert ape.active_schedule.id == "sched-crewed-jack"
         assert ape.active_schedule.callsign == "QRV357"
+        assert ape.active_schedule.status == "Scheduled"
+        assert ape.active_schedule.is_assigned is True
+        assert [c.user_id for c in ape.active_schedule.crew] == ["pilot-jack"]
+        assert ape.active_schedule.crew[0].username == "Jack1107"
         assert ape.pilot is not None
         assert ape.pilot.user_id == "pilot-jack"
+
+    async def test_active_schedule_unassigned_has_empty_crew_and_is_assigned_false(self) -> None:
+        """Unassigned schedules explicitly expose is_assigned=False and empty crew."""
+        aircraft_list = [
+            {
+                "id": "ac-apa",
+                "registration": "A7-APA",
+                "aircraftId": "liv-a35k",
+                "state": 0,
+            }
+        ]
+        v3_positions = {
+            "ac-apa": {
+                "aircraftId": "ac-apa",
+                "latitude": 25.2841,
+                "longitude": 51.6083,
+                "altitude": 31.0,
+                "isOnGround": True,
+                "lastPilotId": "prev-pilot",
+                "lastPilotUsername": "PrevPilot",
+            }
+        }
+        schedules = {
+            "ac-apa": [
+                {
+                    "id": "sched-unassigned-1",
+                    "callsign": "QRV861",
+                    "originIcao": "OTHH",
+                    "destinationIcao": "LFPG",
+                    "status": 1,
+                    "crew": [],
+                },
+            ]
+        }
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=[],
+            schedules_by_aircraft=schedules,
+            v3_positions_by_aircraft=v3_positions,
+        )
+        apa = snapshot.aircraft[0]
+        assert apa.active_schedule is not None
+        assert apa.active_schedule.id == "sched-unassigned-1"
+        assert apa.active_schedule.status == "Scheduled"
+        assert apa.active_schedule.is_assigned is False
+        assert apa.active_schedule.crew == []
+        # Previous pilot may still appear on parked aircraft telemetry, while schedule is unassigned
+        assert apa.pilot is not None
+        assert apa.pilot.user_id == "prev-pilot"
