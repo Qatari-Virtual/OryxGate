@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -171,7 +172,7 @@ async def validation_exception_handler(
     content = build_error_envelope(
         code="VALIDATION_ERROR",
         message="Request validation failed",
-        detail=exc.errors(),
+        detail=jsonable_encoder(exc.errors()),
         request_id=request_id,
     )
     return ORJSONResponse(
