@@ -153,6 +153,11 @@ Forcefully evicts all in-memory cache entries. Future queries will refetch fresh
 }
 ```
 
+#### `GET /dev` *(Development / Testing Only)*
+Serves the lightweight Developer Verification Web UI HTML page for visually inspecting and exercising all OryxGate endpoints against `live.infiniteflight.com`.
+- **Auth Required:** No (for the HTML shell itself; all API calls triggered from the UI require a Bearer token entered by the developer)
+- **Safety Guardrail:** Enabled only when `ENVIRONMENT` is `development`, `dev`, `local`, or `testing` (or `DEBUG=true`). Returns `404 Not Found` in `production` and `staging`.
+
 ---
 
 ### 3.2. Live Fleet & Telemetry

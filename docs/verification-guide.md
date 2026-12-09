@@ -143,9 +143,10 @@ To ensure heuristic changes don't introduce regressions, real-world session payl
 
 ---
 
-## 6. Developer Verification Web UI (`TASK-7.3`)
+## 6. Developer Verification Web UI (`TASK-7.3` / `GET /dev`)
 
-In addition to `scripts/verify_live.py`, a lightweight, dev-only web interface (`dev-ui/` or `GET /dev`, enabled only in development mode) provides an interactive test bench to:
-- **Compare OryxGate vs. `live.infiniteflight.com`:** Inspect fused `/api/v1/fleet/live`, `/stopped`, and `/events` side-by-side with direct `https://live.infiniteflight.com/?flightId=<v2_flight_id>` deep-links, Pass 1/Pass 2 match metadata, and coordinate/speed deltas.
-- **Test All Actions End-to-End:** Trigger read and write endpoints (`claim`, `release`, `POST /pireps`, `pilots/identify`, `pilots/{if_user_id}/flights`, `cache/invalidate`, `force_refresh`, `auth/if/status`) with a configured bearer token.
-- **Pinpoint Failures:** Inspect raw status codes, latency, `request_id`, and structured error envelopes to isolate whether an issue is in Gateway Auth, the IF v3 OAuth pool, IF v2, Crew Center PHP, or MySQL.
+In addition to `scripts/verify_live.py`, a lightweight, dev-only web interface (`GET /dev`, enabled only when `ENVIRONMENT` is `development`, `dev`, `local`, or `testing`, or when `DEBUG=true`; disabled with `404` in `production`/`staging`) provides an interactive test bench to:
+- **Compare OryxGate vs. `live.infiniteflight.com`:** Inspect fused `/api/v1/fleet/live`, `/stopped`, `/aircraft/{registration_or_id}`, and `/events` side-by-side with direct `https://live.infiniteflight.com/?flightId=<v2_flight_id>` deep-links and `>= 20s` enforced auto-refresh intervals.
+- **Inspect Flight Telemetry & Routes:** Query `/api/v1/flights/{flight_id}/route` and `/api/v1/flights/{flight_id}/flightplan` directly from active fleet rows or by UUID.
+- **Test All Actions & Diagnostics End-to-End:** Trigger `claim` / `release` (PR #65), `GET /api/v1/health`, `GET /api/v1/cache/stats`, `POST /api/v1/cache/invalidate`, `force_refresh`, and `GET /api/v1/auth/if/status` with a configured bearer token.
+- **Pinpoint Failures:** Inspect HTTP status codes, latency, `meta.cached`, `meta.cache_age_seconds`, `meta.request_id`, and structured error envelopes cleanly.

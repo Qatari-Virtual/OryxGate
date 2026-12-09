@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from app import __version__
+from app.api.dev import router as dev_router
 from app.api.v1 import v1_router
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
@@ -111,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Routers
     app.include_router(v1_router)
+    app.include_router(dev_router)
 
     return app
 
