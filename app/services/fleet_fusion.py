@@ -349,6 +349,8 @@ class LiveFleetService:
             if aircraft_id in matched or _is_hangared(aircraft):
                 continue
             v3_pos = positions_map.get(aircraft_id)
+            if _is_aircraft_stopped(aircraft, v3_pos):
+                continue
             ac_schedules = schedules_map.get(aircraft_id, ())
             crew_ids = _collect_crew_ids(aircraft, ac_schedules)
             if v3_pos is not None:
@@ -369,10 +371,6 @@ class LiveFleetService:
                 unclaimed_aircraft
             ):
                 if candidate.flight_id in all_aircraft_ids and candidate.flight_id != aircraft_id:
-                    continue
-                if _is_aircraft_stopped(aircraft, v3_pos) and (
-                    candidate.pilot_id is None or candidate.pilot_id not in crew_ids
-                ):
                     continue
                 score = self._score_candidate(
                     candidate=candidate,
