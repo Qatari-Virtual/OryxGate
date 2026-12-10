@@ -60,7 +60,7 @@ Authorization: Bearer <GATEWAY_API_TOKEN>
 ```
 
 ### 2.2. Upstream Infinite Flight OAuth Decoupling
-Downstream clients do not pass or manage Infinite Flight OAuth tokens. OryxGate acts as a secure proxy using a rotating pool of signed-in Organization Admin accounts in `live_if_oauth_tokens` (each with organization permissions: `live:schedules.read`, `live:schedules.write`, `live:aircraft.read`, `live:organizations.read`), scaling throughput as `signed_in_valid_admins × 20 req/min`.
+Downstream clients do not pass or manage Infinite Flight OAuth tokens. OryxGate acts as a secure proxy using a rotating pool of signed-in Organization Admin accounts in `live_if_oauth_tokens` (each with organization permissions: `live:schedules.read`, `live:schedules.write`, `live:aircraft.read`, `live:organizations.read`), scaling throughput as `signed_in_valid_admins Ã— 20 req/min`.
 
 OryxGate automatically monitors, refreshes, and tracks validity (`is_valid`) for each admin token upstream, failing over automatically if any single admin's session is revoked. Downstream clients only need a valid `GATEWAY_API_TOKEN`.
 
@@ -320,7 +320,7 @@ Returns recent state-transition and ACARS events detected across fusion polling 
 ```
 - **Discord Bot Usage (Cursor Polling):**
   1. On bot startup, initialize `last_cursor` to the current UTC ISO-8601 timestamp (so historical startup events are skipped, or omit `since` to inspect recent events).
-  2. Every `30–60s`, poll `GET /api/v1/fleet/events?since={last_cursor}&limit=100` (polling `/fleet/events` automatically keeps the 180s background snapshot warmer alive).
+  2. Every `30â€“60s`, poll `GET /api/v1/fleet/events?since={last_cursor}&limit=100` (polling `/fleet/events` automatically keeps the 180s background snapshot warmer alive).
   3. Because events are returned newest-first and `since` filters strictly (`occurred_at > since`), iterate `reversed(data.events)` to post Discord notifications in chronological order (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`), then advance `last_cursor = data.events[0].occurred_at` when `data.count > 0`.
 
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/claim`
@@ -747,7 +747,7 @@ Returns synced Discord announcements stored in MySQL (`discord_announcements`) b
         "images": [],
         "embeds": [],
         "reactions": [
-          { "emoji": "🇶🇦", "count": 42 }
+          { "emoji": "ðŸ‡¶ðŸ‡¦", "count": 42 }
         ],
         "discordUrl": "https://discord.com/channels/123456/789012/1304829103849102345",
         "pinned": true
@@ -833,56 +833,3 @@ Returns the health and validity status of all signed-in organization admin token
   - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
 
 ---
-
-### 3.7. Discord Announcements
-
-> Full cross-service architecture, MySQL schema, and Oryxie sync specification: [`docs/discord-announcements-sync.md`](./discord-announcements-sync.md).
-
-#### `GET /api/v1/announcements`
-Returns synced Discord announcements stored in MySQL (`discord_announcements`) by Oryxie's hourly sync job. Cached in memory for **300 seconds** (5 minutes).
-- **Auth Required:** Yes (`read` scope)
-- **Query Parameters:**
-  - `feed` (string, optional, default `"announcements"`): Feed identifier (`"announcements"` or `"route_news"`).
-  - `limit` (int, optional, default `25`, `1 <= limit <= 100`): Maximum number of posts to return.
-  - `pinned_only` (bool, optional, default `false`): When `true`, return only pinned posts.
-- **Response (200 OK):**
-```json
-{
-  "success": true,
-  "data": {
-    "feed": "announcements",
-    "posts": [
-      {
-        "id": "1304829103849102345",
-        "title": "Infinite Flight LIVE Operations & Fleet Expansion",
-        "body": "As Qatari Virtual continues to grow...",
-        "author": {
-          "name": "Qatari Virtual Executive Team",
-          "avatar": "https://cdn.discordapp.com/avatars/123/abc.png?size=128",
-          "role": "Staff Announcement"
-        },
-        "timestamp": "2026-10-28T14:00:00Z",
-        "editedTimestamp": null,
-        "images": [],
-        "embeds": [],
-        "reactions": [
-          { "emoji": "🇶🇦", "count": 42 }
-        ],
-        "discordUrl": "https://discord.com/channels/123456/789012/1304829103849102345",
-        "pinned": true
-      }
-    ],
-    "total": 1
-  },
-  "meta": {
-    "cached": true,
-    "cache_age_seconds": 12.4,
-    "timestamp": "2026-12-09T09:00:00Z",
-    "request_id": "req_01hxyz999"
-  }
-}
-```
-- **Error Responses:**
-  - `401 Unauthorized`: Missing or invalid Bearer token.
-  - `422 Unprocessable Content`: Invalid `feed` or out-of-range `limit`.
-  - `503 Service Unavailable`: Database unavailable with no stale cache fallback.
