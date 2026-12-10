@@ -7,9 +7,13 @@ Currently, `QatariVirtualLanding` (`qatarivirtual.com`) renders sample announcem
 Putting a Discord Bot Token inside Cloudflare Pages and polling Discord from edge functions has several drawbacks:
 - **Secret exposure surface:** A privileged `DISCORD_BOT_TOKEN` lives outside the bot's own runtime.
 - **Rate-limit coupling:** Traffic spikes or cache misses hit Discord's REST API directly.
-- **No persistence:** Deleted/historical state or cross-service reuse (e.g., OryxOps, mobile/web apps) requires re-fetching Discord every time.
+- **No persistence & expiring media:** Deleted/historical state requires re-fetching Discord, and Discord CDN attachment URLs (`cdn.discordapp.com/attachments/...`) expire after ~24 hours.
 
-This specification defines a clean, 3-repository architecture that keeps Discord credentials strictly inside **Oryxie**, uses **MySQL** as the durable store, exposes a cached read endpoint in **OryxGate**, and caches at the **Cloudflare Pages** edge for **1 hour**.
+This specification defines a clean, 3-repository architecture that:
+1. Keeps Discord and R2 write credentials strictly inside **Oryxie**.
+2. Persists announcements in **MySQL** and mirrors images to **Cloudflare R2** so media never expires.
+3. Exposes a **public, CORS-enabled, cached** read endpoint in **OryxGate** (`GET /api/v1/announcements`).
+4. Lets **`QatariVirtualLanding`** call OryxGate directly from the browser—eliminating Cloudflare Pages Functions and all Cloudflare Pages secrets.
 
 ---
 
@@ -19,44 +23,47 @@ This specification defines a clean, 3-repository architecture that keeps Discord
 flowchart LR
     Discord["Discord Guild<br/>#announcements / #route-news"]
     Oryxie["Oryxie Bot (VPS)<br/>Hourly Sync Task"]
+    R2["Cloudflare R2<br/>Public Media Bucket"]
     MySQL[("MySQL Database<br/>discord_announcements")]
-    OryxGate["OryxGate (VPS :8003)<br/>GET /api/v1/announcements"]
-    CF["Cloudflare Pages Functions<br/>qatarivirtual.com/api/announcements<br/>Cache: s-maxage=3600 (1h)"]
-    Browser["Website Visitors<br/>/announcements & /route-news"]
+    OryxGate["OryxGate (VPS :8003)<br/>Public GET /api/v1/announcements<br/>CORS + 300s Cache"]
+    Browser["Website Visitors<br/>qatarivirtual.com<br/>/announcements & /route-news"]
 
     Discord -->|"Hourly channel.history()"| Oryxie
+    Oryxie -->|"Upload images (immutable)"| R2
     Oryxie -->|"Upsert new/edited + Delete removed"| MySQL
     MySQL -->|"aiomysql query"| OryxGate
-    OryxGate -->|"Bearer token + 60s-300s TTL cache"| CF
-    CF -->|"1-hour Edge Cache"| Browser
+    OryxGate -->|"Direct fetch (no auth, CORS)"| Browser
+    R2 -->|"Direct image load (CDN)"| Browser
 ```
 
 ### Repository Responsibilities
 
 | Repository | Role | Schedule / Caching |
 | :--- | :--- | :--- |
-| **`Qatari-Virtual/Oryxie`** | Polls configured Discord announcement channels, normalizes messages, and reconciles them against MySQL (`UPSERT` new/edited, `DELETE` removed). | Runs **every 1 hour** (`tasks.loop(hours=1)`) + on startup. |
-| **`Qatari-Virtual/OryxGate`** | Exposes `GET /api/v1/announcements` backed by MySQL `discord_announcements` with in-memory TTL caching and standard envelope/auth. | In-memory TTL cache: **300s** (5 min). |
-| **`Qatari-Virtual/QatariVirtualLanding`** | Updates Cloudflare Pages Functions (`/api/announcements`, `/api/route-news`) to fetch from OryxGate instead of Discord API directly. | Cloudflare Edge Cache: **`s-maxage=3600`** (1 hour), `stale-while-revalidate=300`. |
+| **`Qatari-Virtual/Oryxie`** | Polls configured Discord announcement channels, mirrors attachment/embed/avatar images to **Cloudflare R2**, normalizes messages, and reconciles them against MySQL (`UPSERT` new/edited, `DELETE` removed). | Runs **every 1 hour** (`tasks.loop(hours=1)`) + on startup. |
+| **`Qatari-Virtual/OryxGate`** | Exposes **public** `GET /api/v1/announcements` backed by MySQL `discord_announcements` with CORS, in-memory TTL caching, and `Cache-Control` headers. | In-memory TTL cache: **300s** (5 min). Edge/browser `Cache-Control`: **`max-age=300, s-maxage=3600`**. |
+| **`Qatari-Virtual/QatariVirtualLanding`** | Calls OryxGate directly from `/announcements` and `/route-news` frontend JS and renders R2 image URLs. Removes `functions/api/announcements.js` and `functions/api/route-news.js`. | Browser / Cloudflare CDN edge cache via OryxGate headers. |
 
 ---
 
 ## 3. Design Review & Key Engineering Safeguards
 
-1. **Why OryxGate (not OryxOps) for the Read API:**
-   - OryxGate is already the organization's public-facing API Gateway (`https://oryxgate.qatarivirtual.com/api/v1`) with `aiomysql` pooling, `ORJSONResponse`, in-memory TTL caching, and `GATEWAY_API_TOKENS` Bearer auth.
-   - OryxOps is an internal operations dashboard; keeping public-website data feeds in OryxGate preserves clean service boundaries.
-2. **Discord CDN Signed URL Expiry (~24h):**
+1. **Public Endpoint Without Cloudflare Pages Functions:**
+   - Announcements and route news are already public website content.
+   - Because `GET /api/v1/announcements` reads from MySQL (never Discord) and is backed by OryxGate's 300s in-memory cache with strict query validation (`feed` allowlist, `limit` `1..100`), exposing it publicly without a Bearer token is safe and removes all proxy/secret overhead in Cloudflare Pages.
+   - **CORS Required:** OryxGate must enable `CORSMiddleware` for `QatariVirtualLanding` origins (e.g., `https://qatarivirtual.com`, `https://www.qatarivirtual.com`, `*.pages.dev`, and `http://localhost:4321` for local dev).
+2. **Permanent Media via Cloudflare R2 (No 24h Discord CDN Expiry):**
    - Discord attachment URLs (`cdn.discordapp.com/attachments/...`) include `ex` and `hm` signature parameters that expire after ~24 hours.
-   - Because Oryxie runs its sync **every 1 hour** and updates existing rows with fresh `images_json` and `embeds_json` from Discord, attachment URLs are continuously refreshed well before expiration.
-3. **Safe Deletion Without Pruning Old History:**
+   - Instead of serving ephemeral Discord URLs or proxying them on every request, **Oryxie** downloads valid image attachments, embed images/thumbnails, and author avatars during sync and uploads them to **Cloudflare R2** with `Cache-Control: public, max-age=31536000, immutable`.
+   - Oryxie stores the permanent public R2 URLs (e.g. `https://media.qatarivirtual.com/announcements/...`) directly in MySQL. Even announcements older than the 50-message sync window retain working images indefinitely.
+3. **Deduplicated R2 Uploads:**
+   - Discord URLs rotate `?ex=...&hm=...` query parameters, so asset keys must be derived from the **canonical URL path** (excluding query string) or Discord attachment/avatar ID—never the full signed URL.
+   - Before downloading/uploading an image, Oryxie checks if the object key already exists in R2 (or matches an already-synced R2 URL in MySQL) so unchanged images are not re-uploaded every hour.
+4. **Safe Deletion Without Pruning Old History:**
    - If Oryxie only fetches the latest `N = 50` messages and deletes everything in MySQL not in those 50, older announcements beyond #50 would be wiped.
-   - **Rule:** When syncing the latest `N` messages, determine `oldest_fetched_id` (or `oldest_published_at`). Only delete MySQL rows for that `feed` where `message_id >= oldest_fetched_id` AND `message_id NOT IN fetched_ids` (using snowflake integer comparison, or fetch full history if channel count is small).
-4. **Multi-Feed Support (`announcements` & `route_news`):**
-   - `QatariVirtualLanding` already has both `functions/api/announcements.js` and `functions/api/route-news.js`.
-   - Including a `feed` column (`'announcements'` | `'route_news'`) allows both pages to share the exact same table, sync loop, and OryxGate endpoint (`?feed=announcements` / `?feed=route_news`).
-5. **No Bot Token in Cloudflare:**
-   - Cloudflare Pages only needs `ORYXGATE_BASE_URL` and a read-only `ORYXGATE_API_TOKEN` (from `GATEWAY_API_TOKENS`), never `DISCORD_BOT_TOKEN`.
+   - **Rule:** When syncing the latest `N` messages, determine `oldest_fetched_id`. Only delete MySQL rows for that `feed` where `CAST(message_id AS UNSIGNED) >= oldest_fetched_id` AND `message_id NOT IN fetched_ids`. When a row is deleted from MySQL, also delete its `announcements/{feed}/{message_id}/` objects from R2 (best-effort).
+5. **Multi-Feed Support (`announcements` & `route_news`):**
+   - Including a `feed` column (`'announcements'` | `'route_news'`) allows both pages to share the same table, sync loop, R2 bucket prefix, and OryxGate endpoint (`?feed=announcements` / `?feed=route_news`).
 
 ---
 
@@ -91,44 +98,70 @@ CREATE TABLE IF NOT EXISTS discord_announcements (
 ### Column Notes
 - `message_id`: Discord snowflake ID as string (preserves 64-bit precision across JS/JSON/Python).
 - `feed`: Logical feed key (`announcements`, `route_news`).
-- `images_json`: JSON array of image URLs extracted from message attachments and embed images.
-- `embeds_json`: JSON array of normalized embed objects (`{title, description, url, color, image, thumbnail, fields}`).
+- `author_avatar`: Permanent R2 URL (or `/images/Logo2.png` fallback).
+- `images_json`: JSON array of permanent R2 image URLs extracted from message attachments and embed images.
+- `embeds_json`: JSON array of normalized embed objects (`{title, description, url, color, image, thumbnail, fields}`) with `image` and `thumbnail` rewritten to R2 URLs.
 - `reactions_json`: JSON array of `{emoji, count}` objects (emoji is Unicode char or custom CDN PNG URL).
 
 ---
 
-## 5. Oryxie Sync Specification (`Qatari-Virtual/Oryxie`)
+## 5. Oryxie Sync & R2 Media Pipeline (`Qatari-Virtual/Oryxie`)
 
 ### Configuration
-Add optional environment variables to Oryxie:
+Add environment variables to Oryxie:
 - `ANNOUNCEMENTS_CHANNEL_ID`: Discord channel ID for `#announcements`.
 - `ROUTE_NEWS_CHANNEL_ID`: *(optional)* Discord channel ID for `#route-news`.
 - `ANNOUNCEMENTS_SYNC_LIMIT`: Number of recent messages to fetch per sync (default `50`, max `100`).
+- **Cloudflare R2 Settings:**
+  - `R2_ACCOUNT_ID`: Cloudflare account ID (for S3 endpoint `https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com`).
+  - `R2_ACCESS_KEY_ID`: R2 API token access key ID (with Object Read & Write on the media bucket).
+  - `R2_SECRET_ACCESS_KEY`: R2 API token secret key.
+  - `R2_BUCKET_NAME`: R2 bucket name (e.g. `qatarivirtual-media`).
+  - `R2_PUBLIC_BASE_URL`: Public custom domain or `r2.dev` base URL (e.g. `https://media.qatarivirtual.com`).
+
+### R2 Key Layout & Upload Rules
+- **Message Attachments / Embed Images:**
+  `announcements/{feed}/{message_id}/{sha256(canonical_url_path)[:16]}.{ext}`
+- **Author Avatars:**
+  `announcements/avatars/{author_id}/{avatar_hash}.{ext}`
+- **Validation & Safety:**
+  - Only download from `cdn.discordapp.com` or `media.discordapp.net`.
+  - Enforce allowed `Content-Type` (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) and max file size (e.g. `15 MB`).
+  - Upload with `CacheControl="public, max-age=31536000, immutable"`.
+  - Skip upload if `head_object` confirms the key already exists in R2.
+  - If an image fails to download/upload transiently, log a warning and fall back to the Discord URL for that cycle (retried on the next hourly sync).
 
 ### Hourly Sync Algorithm
 1. **Schedule:** `discord.ext.tasks.loop(hours=1)` started in `cog_load` (runs immediately once bot is `wait_until_ready()`, then every 1 hour).
 2. **Fetch:** For each configured `(feed, channel_id)`:
    - Fetch up to `ANNOUNCEMENTS_SYNC_LIMIT` messages via `channel.history(limit=limit)`.
    - Filter to messages where `msg.type in (MessageType.default, MessageType.reply)` and the message has non-empty `content`, `embeds`, or `attachments`.
-3. **Transform:**
+3. **Mirror Media to R2:**
+   - Download & upload attachment images, embed `image`/`thumbnail`, and `author_avatar` to R2 (skipping keys already present in R2).
+   - Replace Discord URLs with `{R2_PUBLIC_BASE_URL}/{key}`.
+4. **Transform:**
    - Strip `@everyone`, `@here`, role mentions `<@&...>`, user mentions `<@!id>` -> `@Pilot`, custom emoji tags, and format Discord timestamps `<t:unix:...>` to UTC strings.
    - Derive `title` from the first markdown heading (`# ...`), bold header (`**...**`), or short first line (`<= 100` chars), falling back to `embeds[0].title` or `"Qatari Virtual Announcement"`.
-   - Extract `images`, `embeds`, `reactions`, `author` (`global_name` or `name`, avatar URL or `/images/Logo2.png`), `pinned`, `published_at`, `edited_at`, and `discord_url` (`https://discord.com/channels/{guild_id}/{channel_id}/{msg.id}`).
-4. **Reconcile with MySQL:**
-   - **Upsert:** `INSERT INTO discord_announcements (...) VALUES (...) ON DUPLICATE KEY UPDATE ...` for all fetched valid messages (refreshes edits, pin state, reaction counts, and Discord CDN attachment URLs).
-   - **Delete:** Delete rows for `feed` where `CAST(message_id AS UNSIGNED) >= oldest_fetched_snowflake` AND `message_id NOT IN fetched_ids` (so messages deleted on Discord are removed from the DB without wiping older history beyond the fetch window).
-5. **Error Handling:** Log and swallow transient Discord/MySQL errors per channel so one failed sync does not crash the background loop.
-
-*(Optional future enhancement: add `on_message` / `on_message_edit` / `on_message_delete` listeners for instant updates while keeping the hourly sync as the authoritative reconciliation sweep.)*
+   - Extract `images`, `embeds`, `reactions`, `author`, `pinned`, `published_at`, `edited_at`, and `discord_url` (`https://discord.com/channels/{guild_id}/{channel_id}/{msg.id}`).
+5. **Reconcile with MySQL & R2:**
+   - **Upsert:** `INSERT INTO discord_announcements (...) VALUES (...) ON DUPLICATE KEY UPDATE ...` for all fetched valid messages (refreshes edits, pin state, reaction counts, and R2 URLs).
+   - **Delete:** Delete rows for `feed` where `CAST(message_id AS UNSIGNED) >= oldest_fetched_snowflake` AND `message_id NOT IN fetched_ids`, and remove their `announcements/{feed}/{message_id}/` objects from R2.
+6. **Error Handling:** Log and swallow transient Discord/R2/MySQL errors per channel so one failed sync does not crash the background loop.
 
 ---
 
 ## 6. OryxGate API Contract (`Qatari-Virtual/OryxGate`)
 
+### CORS Configuration (`app/main.py` & `app/config.py`)
+- Add `CORS_ALLOWED_ORIGINS` setting (defaulting to `["https://qatarivirtual.com", "https://www.qatarivirtual.com"]`, configurable for `http://localhost:4321` and `*.pages.dev` preview URLs).
+- Attach FastAPI `CORSMiddleware` allowing `GET` and `OPTIONS` for public consumption.
+
 ### Endpoint: `GET /api/v1/announcements`
 Returns synced Discord announcements from MySQL, cached in memory for **300 seconds**.
 
-- **Auth Required:** Yes (`Authorization: Bearer <GATEWAY_API_TOKEN>`, `read` scope).
+- **Auth Required:** **No** (public endpoint, matching `GET /api/v1/health`).
+- **Response Headers:**
+  - `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=300`
 - **Query Parameters:**
   - `feed` (string, optional, default `"announcements"`): Feed identifier (`"announcements"` or `"route_news"`).
   - `limit` (int, optional, default `25`, min `1`, max `100`): Maximum number of posts to return.
@@ -147,12 +180,14 @@ Returns synced Discord announcements from MySQL, cached in memory for **300 seco
         "body": "As Qatari Virtual continues to grow...",
         "author": {
           "name": "Qatari Virtual Executive Team",
-          "avatar": "https://cdn.discordapp.com/avatars/123/abc.png?size=128",
+          "avatar": "https://media.qatarivirtual.com/announcements/avatars/123/abc.png",
           "role": "Staff Announcement"
         },
         "timestamp": "2026-10-28T14:00:00Z",
         "editedTimestamp": null,
-        "images": [],
+        "images": [
+          "https://media.qatarivirtual.com/announcements/announcements/1304829103849102345/a1b2c3d4e5f60718.png"
+        ],
         "embeds": [],
         "reactions": [
           { "emoji": "🇶🇦", "count": 42 }
@@ -172,7 +207,6 @@ Returns synced Discord announcements from MySQL, cached in memory for **300 seco
 }
 ```
 - **Error Responses:**
-  - `401 Unauthorized`: Missing or invalid Bearer token.
   - `422 Unprocessable Content`: Invalid `feed`, `limit` out of bounds (`1..100`), or invalid boolean.
   - `503 Service Unavailable`: Database unavailable and no cached data available. (If stale cache exists, serve stale cache with `cached: true` per OryxGate resilience rules.)
 
@@ -180,24 +214,9 @@ Returns synced Discord announcements from MySQL, cached in memory for **300 seco
 
 ## 7. Website Integration (`Qatari-Virtual/QatariVirtualLanding`)
 
-### Cloudflare Pages Environment Variables
-- `ORYXGATE_BASE_URL`: e.g. `https://oryxgate.qatarivirtual.com`
-- `ORYXGATE_API_TOKEN`: Read-only `GATEWAY_API_TOKEN` (stored as a Cloudflare Pages secret; never exposed to browser JS).
-- *(Deprecates `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID`, `DISCORD_ROUTE_NEWS_CHANNEL_ID`, `DISCORD_GUILD_ID` from Cloudflare Pages.)*
-
-### Pages Functions (`functions/api/announcements.js` & `functions/api/route-news.js`)
-1. Call `GET ${ORYXGATE_BASE_URL}/api/v1/announcements?feed=announcements&limit=25` (or `feed=route_news`) with `Authorization: Bearer ${ORYXGATE_API_TOKEN}`.
-2. Map the OryxGate response (`json.data.posts`) into the existing frontend contract:
-   ```json
-   {
-     "configured": true,
-     "posts": [...],
-     "fetchedAt": "2026-12-09T09:00:00Z"
-   }
-   ```
-3. Set response header:
-   ```http
-   Cache-Control: public, s-maxage=3600, stale-while-revalidate=300
-   ```
-   so Cloudflare's edge caches the payload for **1 hour** across all visitors.
-4. Keep `src/pages/announcements.astro` and `src/pages/blog.astro` showing the fallback demo banner **only** when `configured === false` (i.e. when `ORYXGATE_BASE_URL` / `ORYXGATE_API_TOKEN` are not set).
+### Direct-to-OryxGate Frontend Fetch (No Cloudflare Functions)
+- **Remove Cloudflare Pages Functions:** Delete `functions/api/announcements.js` and `functions/api/route-news.js` (along with `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID`, `DISCORD_ROUTE_NEWS_CHANNEL_ID`, `DISCORD_GUILD_ID`, and any `ORYXGATE_API_TOKEN` environment variables).
+- **Frontend Pages (`src/pages/announcements.astro` & `src/pages/blog.astro`):**
+  1. Fetch directly from `https://oryxgate.qatarivirtual.com/api/v1/announcements?feed=announcements&limit=25` (or `feed=route_news`).
+  2. Read `json.data.posts` directly into the existing post renderer (all image URLs already point to Cloudflare R2).
+  3. Fall back to the demo/unavailable state only if the OryxGate request fails or returns `success !== true`.
