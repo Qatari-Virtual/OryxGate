@@ -1,0 +1,138 @@
+"""End-to-end tests for the Discord announcements endpoint."""
+
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+
+class FakeAnnouncementsDatabase:
+    """Small database substitute for endpoint tests."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.fetch_calls = 0
+
+    async def fetch_all(
+        self, query: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        self.fetch_calls += 1
+        return self.rows
+
+
+@pytest.fixture
+def announcement_rows() -> list[dict[str, Any]]:
+    return [
+        {
+            "message_id": "123456789012345678",
+            "feed": "announcements",
+            "channel_id": "111111111111111111",
+            "guild_id": "222222222222222222",
+            "title": "Operations Update",
+            "body": "The weekly operations schedule is available.",
+            "author_name": "QRV Staff",
+            "author_avatar": "https://example.com/avatar.png",
+            "author_role": "Staff Announcement",
+            "images_json": '["https://example.com/image.png"]',
+            "embeds_json": "[]",
+            "reactions_json": '[{"emoji":"👍","count":3}]',
+            "discord_url": "https://discord.com/channels/1/2/3",
+            "pinned": 1,
+            "published_at": datetime(2026, 12, 9, 12, 0, tzinfo=UTC),
+            "edited_at": None,
+        }
+    ]
+
+
+@pytest.mark.anyio
+async def test_announcements_requires_authentication(async_client: Any) -> None:
+    response = await async_client.get("/api/v1/announcements")
+
+    assert response.status_code == 401
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"feed": "invalid"},
+        {"limit": 0},
+        {"limit": 101},
+        {"pinned_only": "not-a-boolean"},
+    ],
+)
+async def test_announcements_rejects_invalid_query_parameters(
+    async_client: Any, params: dict[str, Any]
+) -> None:
+    response = await async_client.get(
+        "/api/v1/announcements",
+        params=params,
+        headers={"Authorization": "Bearer gw_test_token_alpha"},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_announcements_returns_normalized_posts(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
+    database = FakeAnnouncementsDatabase(announcement_rows)
+    test_app.state.db_manager = database
+
+    response = await async_client.get(
+        "/api/v1/announcements",
+        headers={"Authorization": "Bearer gw_test_token_alpha"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["success"] is True
+    assert body["data"]["feed"] == "announcements"
+    assert len(body["data"]["posts"]) == 1
+
+    post = body["data"]["posts"][0]
+    assert post["id"] == "123456789012345678"
+    assert post["title"] == "Operations Update"
+    assert post["author"]["name"] == "QRV Staff"
+    assert post["author"]["role"] == "Staff Announcement"
+    assert post["images"] == ["https://example.com/image.png"]
+    assert post["pinned"] is True
+    assert post["discordUrl"] == "https://discord.com/channels/1/2/3"
+
+
+@pytest.mark.anyio
+async def test_announcements_uses_cache(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
+    database = FakeAnnouncementsDatabase(announcement_rows)
+    test_app.state.db_manager = database
+
+    headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+    first = await async_client.get("/api/v1/announcements", headers=headers)
+    second = await async_client.get("/api/v1/announcements", headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert database.fetch_calls == 1
+    assert first.json()["meta"]["cached"] is False
+    assert second.json()["meta"]["cached"] is True
+
+
+@pytest.mark.anyio
+async def test_announcements_supports_route_news_feed(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
+    database = FakeAnnouncementsDatabase(announcement_rows)
+    test_app.state.db_manager = database
+
+    response = await async_client.get(
+        "/api/v1/announcements",
+        params={"feed": "route_news", "limit": 10},
+        headers={"Authorization": "Bearer gw_test_token_alpha"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["feed"] == "route_news"
