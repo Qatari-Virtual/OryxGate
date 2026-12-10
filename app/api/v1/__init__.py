@@ -3,7 +3,8 @@
 from fastapi import APIRouter
 
 from app.api.v1.aircraft import router as aircraft_router
-from app.api.v1.announcements import router as announcements_routerfrom app.api.v1.auth import router as auth_router
+from app.api.v1.announcements import router as announcements_router
+from app.api.v1.auth import router as auth_router
 from app.api.v1.cache import router as cache_router
 from app.api.v1.fleet import router as fleet_router
 from app.api.v1.flights import router as flights_router

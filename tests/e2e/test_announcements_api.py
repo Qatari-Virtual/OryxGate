@@ -1,6 +1,7 @@
 """End-to-end tests for the Discord announcements endpoint."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -8,17 +9,19 @@ import pytest
 class FakeAnnouncementsDatabase:
     """Small database substitute for endpoint tests."""
 
-    def __init__(self, rows: list[dict]) -> None:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.fetch_calls = 0
 
-    async def fetch_all(self, query: str, params=None) -> list[dict]:
+    async def fetch_all(
+        self, query: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         self.fetch_calls += 1
         return self.rows
 
 
 @pytest.fixture
-def announcement_rows() -> list[dict]:
+def announcement_rows() -> list[dict[str, Any]]:
     return [
         {
             "message_id": "123456789012345678",
@@ -42,7 +45,7 @@ def announcement_rows() -> list[dict]:
 
 
 @pytest.mark.anyio
-async def test_announcements_requires_authentication(async_client):
+async def test_announcements_requires_authentication(async_client: Any) -> None:
     response = await async_client.get("/api/v1/announcements")
 
     assert response.status_code == 401
@@ -58,7 +61,9 @@ async def test_announcements_requires_authentication(async_client):
         {"pinned_only": "not-a-boolean"},
     ],
 )
-async def test_announcements_rejects_invalid_query_parameters(async_client, params):
+async def test_announcements_rejects_invalid_query_parameters(
+    async_client: Any, params: dict[str, Any]
+) -> None:
     response = await async_client.get(
         "/api/v1/announcements",
         params=params,
@@ -69,7 +74,9 @@ async def test_announcements_rejects_invalid_query_parameters(async_client, para
 
 
 @pytest.mark.anyio
-async def test_announcements_returns_normalized_posts(test_app, async_client, announcement_rows):
+async def test_announcements_returns_normalized_posts(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
     database = FakeAnnouncementsDatabase(announcement_rows)
     test_app.state.db_manager = database
 
@@ -96,7 +103,9 @@ async def test_announcements_returns_normalized_posts(test_app, async_client, an
 
 
 @pytest.mark.anyio
-async def test_announcements_uses_cache(test_app, async_client, announcement_rows):
+async def test_announcements_uses_cache(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
     database = FakeAnnouncementsDatabase(announcement_rows)
     test_app.state.db_manager = database
 
@@ -113,7 +122,9 @@ async def test_announcements_uses_cache(test_app, async_client, announcement_row
 
 
 @pytest.mark.anyio
-async def test_announcements_supports_route_news_feed(test_app, async_client, announcement_rows):
+async def test_announcements_supports_route_news_feed(
+    test_app: Any, async_client: Any, announcement_rows: list[dict[str, Any]]
+) -> None:
     database = FakeAnnouncementsDatabase(announcement_rows)
     test_app.state.db_manager = database
 
