@@ -33,6 +33,33 @@ pm2 start ecosystem.config.js
 pm2 save
 ```
 
+### Autostart After VPS Reboot (systemd)
+`pm2 save` only writes the process list to `~/.pm2/dump.pm2`. Something must run `pm2 resurrect` at boot, otherwise the PM2 daemon stays down and `pm2 list` is empty after a reboot. This is a one-time setup per VPS:
+
+```bash
+# As the oryxgate user: start the app and save a NON-empty process list
+pm2 start ecosystem.config.js
+pm2 save
+
+# Print the systemd install command, then run the printed line (needs sudo/root)
+pm2 startup systemd
+#   sudo env PATH=$PATH:<node bin dir> pm2 startup systemd -u oryxgate --hp /home/oryxgate
+```
+
+Verify:
+```bash
+systemctl status pm2-oryxgate --no-pager   # Loaded: enabled
+sudo reboot
+pm2 list                                    # oryxgate should be online after boot
+```
+
+> [!WARNING]
+> - Run `pm2 startup` / `pm2 save` as the `oryxgate` user, never as root. Root has its own separate `~/.pm2`.
+> - Never `pm2 save` while the list is empty (e.g. between `pm2 delete` and `pm2 start`); the next boot would restore nothing.
+> - If node is installed via nvm, its bin directory must appear in the unit's `Environment=PATH=` line (use the exact line printed by `pm2 startup`). Otherwise the service fails with `node: No such file or directory`.
+> - The CI deploy workflow (`.github/workflows/deploy.yml`) already runs `pm2 save` after `pm2 start`, so the saved list stays current across deploys.
+> - Troubleshooting: `journalctl -u pm2-oryxgate -b --no-pager`.
+
 ### Checking Port Availability
 Before deploying or changing ports on the VPS, verify the target port is free:
 ```bash
