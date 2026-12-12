@@ -52,7 +52,7 @@ So the pilot types the password once. Opening a second app is a quick redirect w
 - Exact-match redirect URIs per client, single-use codes (60 s), PKCE required.
 - Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only. CSRF token on the login form.
 - **Weak password hashing:** existing rows use bcrypt cost 4 (confirmed on at least one), which is cheap to crack if the table leaks. The service upgrades each hash to cost 12 when that pilot signs in (`$2y$` prefix, so CC can still verify).
-- MD5 and plaintext values are rejected, as CC rejects them. The migration reports how many such rows exist.
+- MD5 and plaintext values are rejected, as CC rejects them.
 
 ## 6. Logout
 

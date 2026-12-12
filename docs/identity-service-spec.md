@@ -78,7 +78,7 @@ UPDATE pilots SET password = %s WHERE id = %s AND password = %s
 - The `password = <old hash>` condition avoids overwriting a concurrent password change.
 - A failed write is logged and does not fail the login.
 
-This only upgrades pilots who sign in through this service. `python -m app.identity.migrate` reports how many active pilots still have a weak or non-bcrypt value.
+This only upgrades pilots who sign in through this service.
 
 ## 4. Sessions
 
@@ -160,19 +160,18 @@ Pages follow the QRVLIVE sign-in look: a white card on a burgundy gradient, the 
 
 ## 7. Database
 
-Created by `python -m app.identity.migrate` (safe to run repeatedly). `pilots` keeps its schema.
+Tables are created **by hand** with [`deploy/sql/identity.sql`](../deploy/sql/identity.sql). Neither the application nor the deploy runs schema changes, and the application's database user has no `CREATE` right. `pilots` keeps its schema.
 
 - `auth_sessions(session_hash CHAR(64) PK, pilot_id INT, password_fingerprint CHAR(64), auth_time DATETIME, expires_at DATETIME)`
 - `auth_codes(code_hash CHAR(64) PK, client_id, pilot_id, redirect_uri, code_challenge, nonce, scope, auth_time, expires_at, used_at)`
 
 Client registration lives in the JSON file rather than an `auth_clients` table. Expired rows are removed during login.
 
-The database user needs `SELECT, UPDATE(password)` on `pilots`, full DML on the two `auth_` tables, and `CREATE` for the migration.
+The database user needs `SELECT, UPDATE(password)` on `pilots`, and `SELECT, INSERT, UPDATE, DELETE` on the two `auth_` tables.
 
 ## 8. Commands
 
 | Command | Purpose |
 | :--- | :--- |
 | `python -m app.identity.keys <path>` | Create the signing key if missing (mode `600`) |
-| `python -m app.identity.migrate` | Create tables, report weak password rows |
 | `python -m app.identity.clients <client_id>` | Print a new client secret and its SHA-256 |

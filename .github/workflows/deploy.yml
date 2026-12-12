@@ -74,7 +74,7 @@ jobs:
             AUTH_ISSUER=$(grep '^AUTH_ISSUER=' .env | cut -d= -f2- | tr -d '"\r' || true)
             if [ -n "$AUTH_ISSUER" ]; then
               KEY_PATH=$(grep '^AUTH_SIGNING_KEY_PATH=' .env | cut -d= -f2- | tr -d '"\r' || true)
-              { .venv/bin/python -m app.identity.keys "$KEY_PATH" && .venv/bin/python -m app.identity.migrate; } \
+              .venv/bin/python -m app.identity.keys "$KEY_PATH" \
                 || echo "::warning::Sign-in setup failed, see the log above."
             fi
 
