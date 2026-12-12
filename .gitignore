@@ -40,6 +40,10 @@ htmlcov/
 .env.local
 .env.*.local
 
+# Sign-in service secrets
+auth-clients.json
+*.pem
+
 # IDE & OS
 .vscode/
 .idea/

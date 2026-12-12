@@ -121,3 +121,43 @@ All internal and external services consuming Infinite Flight / VA fleet state **
 - [ ] Send `Authorization: Bearer <token>` on every request.
 - [ ] Parse `success`, `data`, `error`, and `meta.request_id` for logging and retries.
 - [ ] Remove any redundant direct Infinite Flight v2/v3 polling loops from the consumer.
+
+---
+
+## 4. Sign-In Service (`auth.qatarivirtual.com`)
+
+Served by the same `oryxgate` process, selected by hostname. Spec: [identity-service-spec.md](./identity-service-spec.md).
+
+| Item | Value |
+| :--- | :--- |
+| PM2 name | `oryxgate` (shared) |
+| Bind | `127.0.0.1:8003` (shared) |
+| Nginx | [`deploy/nginx/auth.qatarivirtual.com.conf`](../deploy/nginx/auth.qatarivirtual.com.conf) |
+
+### First-time setup
+1. Point DNS for `auth.qatarivirtual.com` at the VPS.
+2. Grant the database user the rights below (as a MySQL admin, adjusting names to match `.env`):
+   ```sql
+   -- CREATE is needed in the table grants: MySQL refuses grants on missing tables without it.
+   GRANT SELECT, UPDATE (password) ON <db>.pilots TO '<user>'@'localhost';
+   GRANT CREATE, SELECT, INSERT, UPDATE, DELETE ON <db>.auth_sessions TO '<user>'@'localhost';
+   GRANT CREATE, SELECT, INSERT, UPDATE, DELETE ON <db>.auth_codes TO '<user>'@'localhost';
+   ```
+3. Add to `~/oryxgate/.env`:
+   ```bash
+   AUTH_ISSUER=https://auth.qatarivirtual.com
+   AUTH_SIGNING_KEY_PATH=/home/oryxgate/.oryxgate-auth/signing_key.pem
+   ```
+4. Create `~/oryxgate/auth-clients.json` ([how](./sso-client-integration.md#1-register-the-application)).
+5. Install the Nginx config and certificate (commands are at the top of the file).
+6. Run the **Deploy OryxGate** workflow. It creates the signing key and tables, restarts `oryxgate` and checks the sign-in health endpoint.
+
+Before the first deploy, back up the `pilots` table: the service rewrites weak password hashes as pilots sign in.
+
+### Automatic deployment
+When `AUTH_ISSUER` is set, `deploy.yml` creates the key and tables before restarting. A sign-in setup problem only raises a warning there, and the gateway still starts. The final health check then fails the workflow if sign-in did not come up.
+
+### Operations
+- Logs: `pm2 logs oryxgate`.
+- Keep `signing_key.pem` and `auth-clients.json` out of Git. Replacing the key invalidates issued tokens, not central sessions.
+- After editing `auth-clients.json` or `.env`: `pm2 restart oryxgate`.

@@ -1,0 +1,25 @@
+{
+  "clients": [
+    {
+      "client_id": "oryxops",
+      "name": "OryxOps",
+      "client_secret_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "redirect_uris": ["https://live.qatarivirtual.com/api/auth/sso/callback"],
+      "post_logout_redirect_uris": ["https://live.qatarivirtual.com/"]
+    },
+    {
+      "client_id": "oryxpace",
+      "name": "Oryxpace",
+      "client_secret_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "redirect_uris": ["https://REPLACE-oryxpace-host.qatarivirtual.com/auth/sso/callback"],
+      "post_logout_redirect_uris": ["https://REPLACE-oryxpace-host.qatarivirtual.com/"]
+    },
+    {
+      "client_id": "crewcenter",
+      "name": "Crew Center",
+      "client_secret_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "redirect_uris": ["https://crew.qatarivirtual.com/index.php/auth/sso/callback"],
+      "post_logout_redirect_uris": ["https://crew.qatarivirtual.com/"]
+    }
+  ]
+}

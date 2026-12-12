@@ -6,18 +6,21 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Host
 
 from app import __version__
 from app.api.dev import router as dev_router
 from app.api.v1 import v1_router
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
+from app.identity.main import create_identity_app
 
 logger = logging.getLogger("oryxgate.http")
 
@@ -82,9 +85,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     warmer = getattr(app.state, "fleet_warmer", None)
     if warmer is not None:
         await warmer.stop()
+    identity: FastAPI | None = app.state.identity_app
+    if identity is not None:
+        # Mounted apps get no lifespan events of their own.
+        async with identity.router.lifespan_context(identity):
+            pass
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def load_identity_app() -> FastAPI | None:
+    """Build the sign-in service, or return None so a setup problem never stops the gateway."""
+    try:
+        return create_identity_app()
+    except Exception as exc:
+        logger.warning("Sign-in service is disabled: %s", exc)
+        return None
+
+
+def create_app(settings: Settings | None = None, identity_app: FastAPI | None = None) -> FastAPI:
     """Create and configure an OryxGate FastAPI application instance."""
     _configure_logging()
     app = FastAPI(
@@ -114,7 +131,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(v1_router)
     app.include_router(dev_router)
 
+    # The sign-in service answers only on the hostname of AUTH_ISSUER.
+    app.state.identity_app = identity_app
+    if identity_app is not None:
+        host = urlsplit(identity_app.state.identity.settings.auth_issuer).hostname
+        app.router.routes.insert(0, Host(str(host), app=identity_app))
+
     return app
 
 
-app = create_app()
+app = create_app(identity_app=load_identity_app())

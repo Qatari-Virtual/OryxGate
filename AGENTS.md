@@ -82,6 +82,7 @@ OryxGate/
 │   ├── models/                     # Domain dataclasses & Pydantic schemas
 │   ├── upstream/                   # Client wrappers for IF v2/v3, CC, MySQL
 │   ├── services/                   # LiveFleetService, PIREPService, etc.
+│   ├── identity/                   # Sign-in service (own ASGI app, mounted by main.py)
 │   └── api/                        # FastAPI route handlers
 │       └── v1/
 ├── tests/                          # Automated Test Suite (written before code)
@@ -111,6 +112,7 @@ Infinite Flight's Public APIs strictly penalize aggressive polling. OryxGate act
 ### B. Single Source of Truth for State Fusion & Stateless Boundary
 - The logic that merges Infinite Flight v3 (persistent aircraft roster, schedule slots, claimed crew) with v2 (live multiplayer sessions, speed, breadcrumbs) and identifies **"Stopped at TOD / AP+ Hold"** belongs exclusively inside OryxGate. Downstream clients (Discord bots, WebApps) must never reimplement this heuristic.
 - **Stateless Observer Boundary (Phases 1–4):** OryxGate acts as a pure, stateless telemetry gateway. It identifies stopped airframes, calculates duration, and yields last known pilot metadata. It does **not** manage Discord DM notification waves, escalation timers, or claim state transitions in MySQL `stopped_flights`; the Discord bot retains ownership of notification orchestration.
+- **Sign-In Exception:** `app/identity/` is stateful (sessions, codes, password hash upgrades). `app/main.py` mounts it on its own hostname; no other gateway code may depend on it beyond shared database typing. See `docs/identity-service-spec.md`.
 - **Null Island Filtering:** All telemetry and waypoint coordinates within $\pm 0.001^\circ$ of `(0.0, 0.0)` must be rejected as invalid simulator artifacts.
 
 ### C. Zero Unhandled Crashes on Upstream Outages

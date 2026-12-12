@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 import aiomysql
 
 from app.config import Settings, get_settings
+from app.identity.config import IdentitySettings
 
 logger = logging.getLogger("oryxgate.upstream.database")
 
@@ -39,7 +40,7 @@ class DatabaseManager:
 
     def __init__(
         self,
-        settings: Settings | None = None,
+        settings: Settings | IdentitySettings | None = None,
         minsize: int = 1,
         maxsize: int = 10,
         connect_timeout: int = 10,

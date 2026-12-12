@@ -70,8 +70,22 @@ jobs:
             .venv/bin/pip install --upgrade pip
             .venv/bin/pip install -e .
 
+            # Sign-in setup runs only once configured. A failure here must not stop the restart.
+            AUTH_ISSUER=$(grep '^AUTH_ISSUER=' .env | cut -d= -f2- | tr -d '"\r' || true)
+            if [ -n "$AUTH_ISSUER" ]; then
+              KEY_PATH=$(grep '^AUTH_SIGNING_KEY_PATH=' .env | cut -d= -f2- | tr -d '"\r' || true)
+              { .venv/bin/python -m app.identity.keys "$KEY_PATH" && .venv/bin/python -m app.identity.migrate; } \
+                || echo "::warning::Sign-in setup failed, see the log above."
+            fi
+
             echo "Restarting application with PM2..."
             pm2 stop oryxgate || true
             pm2 delete oryxgate || true
             pm2 start ecosystem.config.js
             pm2 save
+
+            if [ -n "$AUTH_ISSUER" ]; then
+              sleep 5
+              AUTH_HOST=${AUTH_ISSUER#*://}
+              curl --fail --silent --show-error -H "Host: ${AUTH_HOST%%/*}" http://127.0.0.1:8003/health
+            fi

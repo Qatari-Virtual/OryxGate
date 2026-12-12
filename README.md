@@ -54,6 +54,10 @@ flowchart TD
 
 ---
 
+## Central Sign-In
+
+The repository also contains the sign-in service for `auth.qatarivirtual.com` (`app/identity/`, served by the gateway process on its own hostname). See [docs/identity-service-spec.md](docs/identity-service-spec.md).
+
 ## 🛠️ Quickstart & Local Setup
 
 ### Prerequisites

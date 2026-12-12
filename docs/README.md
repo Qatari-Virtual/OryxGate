@@ -18,6 +18,9 @@ OryxGate is built using **Spec-Driven Development (SDD)**. The documents in this
 | [**Fleet Fusion Engine**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/fleet-fusion-engine.md)         | In-depth spec for v2/v3 telemetry fusion, TOD holding heuristic, and matching math               | Telemetry & Data Engineers     |
 | [**Upstream Integrations**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/upstream-integrations.md)     | Contracts and caching rules for IF v2, IF v3, Crew Center API, and MySQL                         | Integration Developers         |
 | [**Discord Announcements Sync**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/discord-announcements-sync.md) | Cross-repo spec: Oryxie hourly Discord sync -> MySQL -> OryxGate API -> Cloudflare Pages 1h cache | Bot, Gateway & Web Devs        |
+| [**Sign-In Service**](identity-service-spec.md) | Central sign-in (OpenID Connect): contract, security, storage | Gateway & App Devs |
+| [**Sign-In Client Guide**](sso-client-integration.md) | How to connect an application | App Devs |
+| [**Sign-In RFC**](auth-sso-rfc.md) | Why it is built this way, and the rollout phases | All |
 | [**Deployment & Integration**](deployment-and-integration.md)                                              | VPS PM2/Nginx setup (`127.0.0.1:8003`) and downstream service integration rules/plans           | Ops, Bot & Backend Devs        |
 | [**Developer Integration Guide**](developer-guide.md)                                                    | Quickstart for consumers using `/health`, `/fleet/live`, and `/fleet/stopped`                    | Bot, WebApp & Dashboard Devs   |
 | [**Live Data Verification**](file:///c:/Users/bum90/Bumy/Coding/OryxGate/docs/verification-guide.md)       | Protocols to verify state against the simulator and live.infiniteflight.com                      | QA & Integration Engineers     |

@@ -46,6 +46,8 @@ OryxGate relies on environment variables for external service integration creden
 
 ---
 
+The sign-in service has its own settings (`AUTH_*`), listed in [identity-service-spec.md](./identity-service-spec.md#2-configuration).
+
 ## 3. Ingestion & Validation Rules
 
 1. **Token Ingestion Flexibility & Strict Parsing:**

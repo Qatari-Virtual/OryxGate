@@ -125,3 +125,11 @@ Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance
    Both HTTP client sessions and MySQL connection pools include automated reconnection and retry loops to survive transient network drops.
 3. **Structured Error Logging:**
    All unhandled exceptions are caught by global FastAPI exception handlers and mapped to standard error JSON payloads with trace IDs.
+
+---
+
+## 5. Sign-In Service (same process, own hostname)
+
+`app/identity/` is an OpenID Connect provider for Qatari Virtual applications. The gateway process mounts it for `auth.qatarivirtual.com` only, to save resources on the small VPS.
+
+It is **the one stateful exception** to the gateway's stateless boundary: it stores sessions and authorization codes and upgrades weak `pilots.password` hashes. Gateway code does not handle pilot passwords, and the sign-in code does not read Infinite Flight credentials. See [identity-service-spec.md](./identity-service-spec.md).
