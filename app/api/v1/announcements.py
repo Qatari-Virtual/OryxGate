@@ -40,20 +40,18 @@ def _json_list(value: object) -> list[Any]:
     return []
 
 
+def _ensure_utc(value: datetime) -> datetime:
+    """Normalize a database timestamp to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def _as_utc(value: datetime | None) -> datetime | None:
-    """Ensure database timestamps are represented as UTC."""
+    """Ensure optional database timestamps are represented as UTC."""
     if value is None:
         return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
-def _required_utc(value: datetime) -> datetime:
-    """Normalize a required database timestamp to UTC."""
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
+    return _ensure_utc(value)
 
 
 def _normalize_post(row: dict[str, Any]) -> AnnouncementPost:
@@ -75,7 +73,7 @@ def _normalize_post(row: dict[str, Any]) -> AnnouncementPost:
         reactions=_json_list(row.get("reactions_json")),
         discordUrl=str(row["discord_url"]),
         pinned=bool(row["pinned"]),
-        publishedAt=_required_utc(row["published_at"]),
+        publishedAt=_ensure_utc(row["published_at"]),
         editedAt=_as_utc(row.get("edited_at")),
     )
 
@@ -95,15 +93,15 @@ async def get_announcements(
     pinned_only: bool = Query(False),
 ) -> AnnouncementsResponse:
     """Return normalized announcements from the shared MySQL table."""
-    database = getattr(request.app.state, "db_manager", None)
+    database = getattr(request.app.state, "db", None)
     if database is None:
         database = DatabaseManager(settings=settings)
-        request.app.state.db_manager = database
+        request.app.state.db = database
 
-    cache = getattr(request.app.state, "cache", None)
+    cache = getattr(request.app.state, "announcements_cache", None)
     if not isinstance(cache, AsyncTTLCache):
         cache = AsyncTTLCache(default_ttl=CACHE_TTL_SECONDS)
-        request.app.state.cache = cache
+        request.app.state.announcements_cache = cache
 
     cache_key = f"discord-announcements:{feed}:{limit}:{pinned_only}"
 

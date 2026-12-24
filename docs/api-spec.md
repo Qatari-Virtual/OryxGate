@@ -715,6 +715,70 @@ Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Con
 
 ---
 
+#### `GET /api/v1/auth/if/callback`
+OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates and consumes the single-use `state` from the staged pending flows (rejecting unknown, replayed, or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
+- **Auth Required:** No (authenticated via single-use cryptographic `state`)
+- **Query Parameters:**
+  - `code` (string, required unless `error` is present): Authorization code from Infinite Flight Connect.
+  - `state` (string, required unless `error` is present): CSRF/PKCE state parameter.
+  - `error` (string, optional): OAuth error code returned by Infinite Flight Connect.
+  - `error_description` (string, optional): Human-readable OAuth error description.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "pilot_id": 10,
+    "if_user_id": "uuid-10",
+    "scope": "openid profile offline_access",
+    "expires_at": "2026-11-28T20:00:00Z",
+    "is_valid": true
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:05Z",
+    "request_id": "req_12346"
+  }
+}
+```
+- **Error Responses:**
+  - `400 Bad Request`: OAuth error returned by provider, missing `code`/`state`, invalid/unknown `state`, or expired pending `state`.
+  - `502 Bad Gateway`: Upstream `/connect/token` exchange failed or returned an invalid payload.
+  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
+
+#### `GET /api/v1/auth/if/status`
+Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
+- **Auth Required:** Yes (`admin` scope)
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "valid_admins": 3,
+    "total_admins": 4,
+    "effective_rpm_limit": 60,
+    "admins": [
+      {
+        "pilot_id": 10,
+        "if_user_id": "uuid-10",
+        "is_valid": true,
+        "invalid_reason": null,
+        "is_pending": false,
+        "expires_at": "2026-11-28T19:00:00Z",
+        "is_expired": false
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-11-28T19:00:10Z",
+    "request_id": "req_12347"
+  }
+}
+```
+- **Error Responses:**
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+
+---
+
 ### 3.7. Discord Announcements
 
 > Full cross-service architecture, MySQL schema, and Oryxie sync specification: [`docs/discord-announcements-sync.md`](./discord-announcements-sync.md).
@@ -777,66 +841,5 @@ Returns synced Discord announcements from the shared `discord_announcements` tab
   - `503 Service Unavailable`: Database unavailable and no stale cached response is available.
 
 The endpoint may serve stale cached results when the database is temporarily unavailable. If neither fresh data nor a cached response is available, it returns `503`.
-#### `GET /api/v1/auth/if/callback`
-OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. Validates and consumes the single-use `state` from the staged pending flows (rejecting unknown, replayed, or expired states older than 15 minutes), exchanges `code` + `code_verifier` at Infinite Flight Auth v2 `/connect/token`, and persists the resulting token into `live_if_oauth_tokens` with `is_valid=true`. Raw `access_token` and `refresh_token` are never returned.
-- **Auth Required:** No (authenticated via single-use cryptographic `state`)
-- **Query Parameters:**
-  - `code` (string, required unless `error` is present): Authorization code from Infinite Flight Connect.
-  - `state` (string, required unless `error` is present): CSRF/PKCE state parameter.
-  - `error` (string, optional): OAuth error code returned by Infinite Flight Connect.
-  - `error_description` (string, optional): Human-readable OAuth error description.
-- **Response (200 OK):**
-```json
-{
-  "success": true,
-  "data": {
-    "pilot_id": 10,
-    "if_user_id": "uuid-10",
-    "scope": "openid profile offline_access",
-    "expires_at": "2026-11-28T20:00:00Z",
-    "is_valid": true
-  },
-  "meta": {
-    "timestamp": "2026-11-28T19:00:05Z",
-    "request_id": "req_12346"
-  }
-}
-```
-- **Error Responses:**
-  - `400 Bad Request`: OAuth error returned by provider, missing `code`/`state`, invalid/unknown `state`, or expired pending `state`.
-  - `502 Bad Gateway`: Upstream `/connect/token` exchange failed or returned an invalid payload.
-  - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
-
-#### `GET /api/v1/auth/if/status`
-Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
-- **Auth Required:** Yes (`admin` scope)
-- **Response (200 OK):**
-```json
-{
-  "success": true,
-  "data": {
-    "valid_admins": 3,
-    "total_admins": 4,
-    "effective_rpm_limit": 60,
-    "admins": [
-      {
-        "pilot_id": 10,
-        "if_user_id": "uuid-10",
-        "is_valid": true,
-        "invalid_reason": null,
-        "is_pending": false,
-        "expires_at": "2026-11-28T19:00:00Z",
-        "is_expired": false
-      }
-    ]
-  },
-  "meta": {
-    "timestamp": "2026-11-28T19:00:10Z",
-    "request_id": "req_12347"
-  }
-}
-```
-- **Error Responses:**
-  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
 
 ---
