@@ -189,6 +189,11 @@ Returns the consolidated live snapshot of the entire organization fleet, includi
         "is_on_ground": false,
         "is_stopped": false,
         "is_actively_flying": true,
+        "is_hangared": false,
+        "is_parked": false,
+        "v3_state": "InFlight",
+        "position_updated_at": "2026-11-04T15:29:40Z",
+        "nearest_airport_icao": null,
         "telemetry": {
           "latitude": 25.2609,
           "longitude": 51.5651,
@@ -281,12 +286,12 @@ Returns telemetry, persistence state, and schedule status for a single aircraft.
   - `registration_or_id`: Registration (e.g. `A7-APC` or `A7APC`) or aircraft UUID.
 
 #### `GET /api/v1/fleet/events`
-Returns recent state-transition and ACARS events detected across fusion polling cycles (`TAKEOFF`, `LANDING`, `STOPPED_TOD`, `RESUMED`).
+Returns recent state-transition and ACARS events detected across fusion polling cycles (`TAKEOFF`, `LANDING`, `STOPPED`, `STOPPED_TOD`, `RESUMED`).
 - **Auth Required:** Yes (`read` scope)
 - **Traffic-Gated Background Refresh:** Polling `/fleet/events` also keeps the 180-second background snapshot warmer active so state transitions continue to be detected even if no other fleet endpoints are queried.
 - **Query Parameters:**
   - `since` (string, optional): ISO-8601 UTC timestamp; returns events strictly after this timestamp.
-  - `event_type` (string, optional): Filter by `TAKEOFF`, `LANDING`, `STOPPED_TOD`, or `RESUMED`.
+  - `event_type` (string, optional): Filter by `TAKEOFF`, `LANDING`, `STOPPED`, `STOPPED_TOD`, or `RESUMED`.
   - `limit` (integer, optional, default `100`, max `500`): Maximum number of events returned (ordered newest-first).
 - **Response (200 OK):**
 ```json
@@ -382,7 +387,7 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 ```
 
 #### `GET /api/v1/fleet/schedules`
-Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, and `crew`.
+Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, `crew`, `sequence`, and schedule timestamps (`is_timeless`, `scheduled_departure_utc`, `actual_departure_utc`, `actual_arrival_utc`, `updated_at`), sorted by `(aircraft_id, sequence)`.
 - **Auth Required:** Yes (`read` scope)
 - **Query Parameters:**
   - `registration_or_id` (string, optional): Filter schedules to a specific aircraft registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
@@ -405,7 +410,12 @@ Returns all organization schedules from the cached IF v3 schedules feed (`upstre
         "status": "Scheduled",
         "is_assigned": false,
         "crew": [],
-        "sequence": 1
+        "sequence": 1,
+        "is_timeless": true,
+        "scheduled_departure_utc": null,
+        "actual_departure_utc": null,
+        "actual_arrival_utc": null,
+        "updated_at": "2026-12-09T11:55:00Z"
       },
       {
         "id": "52833dd9-0dd7-46f2-810f-7b53c757d9a0",
@@ -444,6 +454,17 @@ Returns all schedules for a single organization aircraft, backed by the cached I
   - `unassigned_only` (boolean, optional, default `false`): When `true`, return only unassigned schedules (`is_assigned == false`).
   - `include_inactive` (boolean, optional, default `false`): When `true`, include inactive schedules (`Cancelled`, `Arrived`, `Completed`).
 - **Response (200 OK):** Same envelope as `GET /api/v1/fleet/schedules`.
+- **Error Responses:** `404 AIRCRAFT_NOT_FOUND` if `registration_or_id` does not match any aircraft in the organization roster.
+
+#### `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`
+Returns the recent flight log for a single organization aircraft from IF v3 (`GET /live/aircraft/{aircraftId}/flights`), cached in memory for **60 seconds** (never persisted to MySQL). Useful as an optional takeoff safety check before unassigning a crew member.
+- **Auth Required:** Yes (`read` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
+- **Query Parameters:**
+  - `page` (integer, optional): Optional IF v3 page number.
+  - `page_size` (integer, optional): Optional IF v3 page size.
+- **Response (200 OK):** `{ "success": true, "data": { "aircraft_id": "...", "registration": "...", "count": N, "flights": [...] }, "meta": { ... } }`.
 - **Error Responses:** `404 AIRCRAFT_NOT_FOUND` if `registration_or_id` does not match any aircraft in the organization roster.
 
 ---

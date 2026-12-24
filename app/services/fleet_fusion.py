@@ -22,10 +22,29 @@ from app.models.fleet import (
 )
 from app.models.oauth import normalize_utc_datetime
 from app.services.callsign_normalizer import clean_callsign_tokens
-from app.services.corridor_scorer import is_null_island, score_corridor
+from app.services.corridor_scorer import haversine_nm, is_null_island, score_corridor
 
 RouteFetcher = Callable[[str, str], Awaitable[Sequence[Mapping[str, Any]]]]
 BREADCRUMB_CONCURRENCY_LIMIT: int = 2
+NEAREST_AIRPORT_MAX_NM: float = 25.0
+
+_V3_PERSISTENCE_STATE_MAP: dict[str, str] = {
+    "0": "Unknown",
+    "UNKNOWN": "Unknown",
+    "1": "OnGround",
+    "ONGROUND": "OnGround",
+    "ON_GROUND": "OnGround",
+    "PARKED": "OnGround",
+    "2": "InFlight",
+    "INFLIGHT": "InFlight",
+    "IN_FLIGHT": "InFlight",
+    "3": "Cancelled",
+    "CANCELLED": "Cancelled",
+    "4": "Stopped",
+    "STOPPED": "Stopped",
+    "5": "Maintenance",
+    "MAINTENANCE": "Maintenance",
+}
 
 # Pass 2 heuristic scoring weights (docs/fleet-fusion-engine.md Section 3)
 SCORE_BASE_PILOT_MATCH: float = 20.0
@@ -165,6 +184,89 @@ def _is_aircraft_stopped(
     return False
 
 
+def _extract_v3_state(
+    aircraft: Mapping[str, Any],
+    v3_pos: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Normalize IF v3 AircraftPersistenceState from v3 position or roster record."""
+    for source in (v3_pos, aircraft):
+        if source is None:
+            continue
+        raw = source.get("state")
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        return _V3_PERSISTENCE_STATE_MAP.get(text.upper(), text)
+    return None
+
+
+def _extract_position_updated_at(
+    v3_pos: Mapping[str, Any] | None,
+    aircraft: Mapping[str, Any] | None = None,
+) -> datetime | None:
+    """Extract and normalize UTC updatedAt timestamp from IF v3 position or aircraft."""
+    for source in (v3_pos, aircraft):
+        if source is None:
+            continue
+        raw = source.get("updatedAt") or source.get("updated_at")
+        if raw is None:
+            continue
+        try:
+            return normalize_utc_datetime(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _extract_optional_int(record: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = record.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _extract_optional_datetime(record: Mapping[str, Any], *keys: str) -> datetime | None:
+    for key in keys:
+        val = record.get(key)
+        if val is None:
+            continue
+        try:
+            return normalize_utc_datetime(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _find_nearest_airport_icao(
+    telemetry: AircraftTelemetry | None,
+    airport_coords: Mapping[str, tuple[float, float]] | None,
+    *,
+    max_distance_nm: float = NEAREST_AIRPORT_MAX_NM,
+) -> str | None:
+    """Return nearest airport ICAO within max_distance_nm for valid ground telemetry."""
+    if telemetry is None or telemetry.is_null_island or not airport_coords:
+        return None
+    best_icao: str | None = None
+    best_dist = max_distance_nm
+    for icao, coords in airport_coords.items():
+        if not coords or len(coords) != 2:
+            continue
+        a_lat, a_lon = coords
+        if is_null_island(a_lat, a_lon):
+            continue
+        try:
+            dist = haversine_nm(telemetry.latitude, telemetry.longitude, a_lat, a_lon)
+        except ValueError:
+            continue
+        if dist <= best_dist:
+            best_dist = dist
+            best_icao = icao.strip().upper()
+    return best_icao
+
+
 def _is_aircraft_airborne(
     aircraft: Mapping[str, Any],
     v3_pos: Mapping[str, Any] | None = None,
@@ -221,6 +323,15 @@ def _resolve_schedule_endpoints(
 
 class LiveFleetService:
     """Deterministic multi-pass v3/v2 fleet state fusion engine."""
+
+    def __init__(
+        self,
+        *,
+        last_multiplayer_refs: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        self._last_multiplayer_refs: dict[str, tuple[str, str]] = (
+            last_multiplayer_refs if last_multiplayer_refs is not None else {}
+        )
 
     def run_pass_0(
         self,
@@ -574,6 +685,10 @@ class LiveFleetService:
             session_id = _extract_optional_str(
                 aircraft, "sessionId", "lastSessionId", "session_id", "last_session_id"
             )
+            if (not flight_id or not session_id) and aircraft_id in self._last_multiplayer_refs:
+                cached_session_id, cached_flight_id = self._last_multiplayer_refs[aircraft_id]
+                session_id = session_id or cached_session_id
+                flight_id = flight_id or cached_flight_id
 
             breadcrumb: Mapping[str, Any] | None = None
             if get_flight_route is not None and flight_id and session_id:
@@ -625,6 +740,13 @@ class LiveFleetService:
                 is_on_ground=False,
                 is_stopped=True,
                 is_actively_flying=False,
+                is_hangared=_is_hangared(aircraft),
+                is_parked=False,
+                v3_state=_extract_v3_state(aircraft, positions_map.get(aircraft_id)),
+                position_updated_at=_extract_position_updated_at(
+                    positions_map.get(aircraft_id), aircraft
+                ),
+                nearest_airport_icao=None,
                 telemetry=telemetry,
                 multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
                 pilot=pilot_meta,
@@ -703,22 +825,31 @@ class LiveFleetService:
                 continue
 
             if aircraft_id in matched:
-                consolidated.append(
-                    _build_active_state(
-                        aircraft=aircraft,
-                        flight=matched[aircraft_id],
-                        v3_pos=positions_map.get(aircraft_id),
-                        schedules=schedules_map.get(aircraft_id, ()),
-                    )
+                flight = matched[aircraft_id]
+                active_state = _build_active_state(
+                    aircraft=aircraft,
+                    flight=flight,
+                    v3_pos=positions_map.get(aircraft_id),
+                    schedules=schedules_map.get(aircraft_id, ()),
+                    airport_coords=airport_coords,
+                    now=now_utc,
                 )
+                if active_state.multiplayer.session_id and active_state.multiplayer.flight_id:
+                    self._last_multiplayer_refs[aircraft_id] = (
+                        active_state.multiplayer.session_id,
+                        active_state.multiplayer.flight_id,
+                    )
+                consolidated.append(active_state)
             elif aircraft_id in stopped_by_id:
                 consolidated.append(stopped_by_id[aircraft_id])
             else:
+                self._last_multiplayer_refs.pop(aircraft_id, None)
                 consolidated.append(
                     _build_parked_state(
                         aircraft=aircraft,
                         v3_pos=positions_map.get(aircraft_id) or aircraft,
                         schedules=schedules_map.get(aircraft_id, ()),
+                        airport_coords=airport_coords,
                     )
                 )
 
@@ -910,8 +1041,8 @@ def _build_schedule_metadata(
     *,
     pilot_user_id: str | None = None,
 ) -> ScheduleMetadata | None:
-    """Extract primary ScheduleMetadata, preferring active, pilot-matched, and crewed schedules."""
-    best_rank: tuple[bool, bool, bool] | None = None
+    """Extract primary ScheduleMetadata, preferring active, pilot-matched, crewed, then lowest sequence."""
+    best_rank: tuple[bool, bool, bool, float] | None = None
     best_meta: ScheduleMetadata | None = None
 
     for sched in schedules:
@@ -925,10 +1056,13 @@ def _build_schedule_metadata(
 
         crew = extract_schedule_crew(sched)
         crew_ids = {member.user_id for member in crew}
+        sequence = _extract_optional_int(sched, "sequence")
+        seq_rank = float(-sequence) if sequence is not None else float("-inf")
         rank = (
             raw_status in _ACTIVE_SCHEDULE_STATUSES,
             pilot_user_id is not None and pilot_user_id in crew_ids,
             bool(crew_ids),
+            seq_rank,
         )
         if best_rank is None or rank > best_rank:
             best_rank = rank
@@ -942,9 +1076,19 @@ def _build_schedule_metadata(
                 status=normalized_status,
                 is_assigned=bool(crew),
                 crew=crew,
+                sequence=sequence,
+                is_timeless=_extract_bool(sched, "isTimeless", "is_timeless"),
+                scheduled_departure_utc=_extract_optional_datetime(
+                    sched, "scheduledDepartureUtc", "scheduled_departure_utc"
+                ),
+                actual_departure_utc=_extract_optional_datetime(
+                    sched, "actualDepartureUtc", "actual_departure_utc"
+                ),
+                actual_arrival_utc=_extract_optional_datetime(
+                    sched, "actualArrivalUtc", "actual_arrival_utc"
+                ),
+                updated_at=_extract_optional_datetime(sched, "updatedAt", "updated_at"),
             )
-            if rank == (True, True, True):
-                return best_meta
 
     return best_meta
 
@@ -955,14 +1099,71 @@ def _build_active_state(
     flight: Mapping[str, Any],
     schedules: Sequence[Mapping[str, Any]],
     v3_pos: Mapping[str, Any] | None = None,
+    airport_coords: Mapping[str, tuple[float, float]] | None = None,
+    now: datetime | None = None,
 ) -> LiveAircraftState:
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
     is_airborne = _is_flight_airborne(flight, v3_pos=v3_pos)
+    is_hangared = _is_hangared(aircraft)
+    v3_state = _extract_v3_state(aircraft, v3_pos)
+    pos_updated_at = _extract_position_updated_at(v3_pos, aircraft)
+    telemetry = _extract_telemetry(flight, zero_motion=False)
+    is_v3_stopped = _is_aircraft_stopped(aircraft, v3_pos)
     pilot_meta = (
         _build_pilot_metadata(flight, schedules)
         or (_build_pilot_metadata(v3_pos, schedules) if v3_pos is not None else None)
         or _build_pilot_metadata(aircraft)
+    )
+
+    if not is_airborne and is_v3_stopped:
+        now_utc = normalize_utc_datetime(now) if now is not None else datetime.now(UTC)
+        stopped_since = pos_updated_at or now_utc
+        duration_seconds = max(0.0, (now_utc - stopped_since).total_seconds())
+        return LiveAircraftState(
+            aircraft_id=aircraft_id,
+            registration=registration,
+            livery_content_id=_extract_optional_str(
+                aircraft, "liveryId", "livery_content_id", "aircraftId"
+            ),
+            state=AircraftState.STOPPED,
+            is_on_ground=False,
+            is_stopped=True,
+            is_actively_flying=False,
+            is_hangared=is_hangared,
+            is_parked=False,
+            v3_state=v3_state,
+            position_updated_at=pos_updated_at,
+            nearest_airport_icao=None,
+            telemetry=_extract_telemetry(flight, zero_motion=True),
+            multiplayer=MultiplayerMetadata(
+                is_in_multiplayer=True,
+                flight_id=_extract_optional_str(flight, "flightId", "id", "flight_id"),
+                session_id=_extract_optional_str(flight, "sessionId", "session_id"),
+                session_name=_extract_optional_str(flight, "sessionName", "session_name"),
+                callsign=_extract_optional_str(flight, "callsign"),
+            ),
+            pilot=pilot_meta,
+            active_schedule=_build_schedule_metadata(
+                schedules,
+                pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
+            ),
+            stopped_at_tod=False,
+            stopped_since=stopped_since,
+            stopped_duration_seconds=duration_seconds,
+            stopped_display_time=_format_stopped_duration(duration_seconds),
+        )
+
+    state = AircraftState.IN_FLIGHT if is_airborne else AircraftState.ON_GROUND
+    is_parked = (
+        state == AircraftState.ON_GROUND
+        and not is_hangared
+        and v3_state not in ("Maintenance", "Stopped")
+    )
+    nearest_airport_icao = (
+        _find_nearest_airport_icao(telemetry, airport_coords)
+        if state == AircraftState.ON_GROUND
+        else None
     )
     return LiveAircraftState(
         aircraft_id=aircraft_id,
@@ -970,11 +1171,16 @@ def _build_active_state(
         livery_content_id=_extract_optional_str(
             aircraft, "liveryId", "livery_content_id", "aircraftId"
         ),
-        state=AircraftState.IN_FLIGHT if is_airborne else AircraftState.ON_GROUND,
+        state=state,
         is_on_ground=not is_airborne,
         is_stopped=False,
         is_actively_flying=is_airborne,
-        telemetry=_extract_telemetry(flight, zero_motion=False),
+        is_hangared=is_hangared,
+        is_parked=is_parked,
+        v3_state=v3_state,
+        position_updated_at=pos_updated_at,
+        nearest_airport_icao=nearest_airport_icao,
+        telemetry=telemetry,
         multiplayer=MultiplayerMetadata(
             is_in_multiplayer=True,
             flight_id=_extract_optional_str(flight, "flightId", "id", "flight_id"),
@@ -995,9 +1201,16 @@ def _build_parked_state(
     aircraft: Mapping[str, Any],
     v3_pos: Mapping[str, Any],
     schedules: Sequence[Mapping[str, Any]],
+    airport_coords: Mapping[str, tuple[float, float]] | None = None,
 ) -> LiveAircraftState:
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
+    is_hangared = _is_hangared(aircraft)
+    v3_state = _extract_v3_state(aircraft, v3_pos)
+    pos_updated_at = _extract_position_updated_at(v3_pos, aircraft)
+    telemetry = _extract_telemetry(v3_pos, zero_motion=True)
+    is_parked = not is_hangared and v3_state not in ("Maintenance", "Stopped")
+    nearest_airport_icao = _find_nearest_airport_icao(telemetry, airport_coords)
     pilot_meta = _build_pilot_metadata(v3_pos, schedules) or _build_pilot_metadata(
         aircraft, schedules
     )
@@ -1011,7 +1224,12 @@ def _build_parked_state(
         is_on_ground=True,
         is_stopped=False,
         is_actively_flying=False,
-        telemetry=_extract_telemetry(v3_pos, zero_motion=True),
+        is_hangared=is_hangared,
+        is_parked=is_parked,
+        v3_state=v3_state,
+        position_updated_at=pos_updated_at,
+        nearest_airport_icao=nearest_airport_icao,
+        telemetry=telemetry,
         multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
         pilot=pilot_meta,
         active_schedule=_build_schedule_metadata(
@@ -1035,6 +1253,7 @@ class FleetEventType(StrEnum):
 
     TAKEOFF = "TAKEOFF"
     LANDING = "LANDING"
+    STOPPED = "STOPPED"
     STOPPED_TOD = "STOPPED_TOD"
     RESUMED = "RESUMED"
 
@@ -1073,7 +1292,7 @@ def _classify_transition(
     if prev == curr:
         return None
     if curr == AircraftState.STOPPED:
-        return FleetEventType.STOPPED_TOD if stopped_at_tod else None
+        return FleetEventType.STOPPED_TOD if stopped_at_tod else FleetEventType.STOPPED
     if prev == AircraftState.ON_GROUND and curr == AircraftState.IN_FLIGHT:
         return FleetEventType.TAKEOFF
     if curr == AircraftState.ON_GROUND and prev in (AircraftState.IN_FLIGHT, AircraftState.STOPPED):

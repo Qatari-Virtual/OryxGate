@@ -139,6 +139,30 @@ class TestMetadataModels:
         assert minimal.status is None
         assert minimal.is_assigned is False
         assert minimal.crew == []
+        assert minimal.sequence is None
+        assert minimal.is_timeless is None
+        assert minimal.scheduled_departure_utc is None
+        assert minimal.actual_departure_utc is None
+        assert minimal.actual_arrival_utc is None
+        assert minimal.updated_at is None
+
+    def test_schedule_metadata_timestamps_and_sequence(self) -> None:
+        sched = ScheduleMetadata(
+            id="sched-ts",
+            callsign="QTR101",
+            sequence=3,
+            is_timeless=False,
+            scheduled_departure_utc="2026-12-24T12:00:00Z",  # type: ignore[arg-type]
+            actual_departure_utc="2026-12-24T12:05:00Z",  # type: ignore[arg-type]
+            actual_arrival_utc=None,
+            updated_at="2026-12-24T12:06:00Z",  # type: ignore[arg-type]
+        )
+        assert sched.sequence == 3
+        assert sched.is_timeless is False
+        assert sched.scheduled_departure_utc == datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
+        assert sched.actual_departure_utc == datetime(2026, 12, 24, 12, 5, 0, tzinfo=UTC)
+        assert sched.actual_arrival_utc is None
+        assert sched.updated_at == datetime(2026, 12, 24, 12, 6, 0, tzinfo=UTC)
 
     def test_schedule_metadata_empty_callsign_raises(self) -> None:
         with pytest.raises(ValidationError):
@@ -233,6 +257,11 @@ class TestLiveAircraftStateAndSnapshot:
         assert aircraft.multiplayer.is_in_multiplayer is False
         assert aircraft.is_stopped is False
         assert aircraft.is_actively_flying is False
+        assert aircraft.is_hangared is False
+        assert aircraft.is_parked is False
+        assert aircraft.v3_state is None
+        assert aircraft.position_updated_at is None
+        assert aircraft.nearest_airport_icao is None
 
     def test_invalid_aircraft_state_or_negative_duration_raises(self) -> None:
         with pytest.raises(ValidationError):

@@ -385,6 +385,26 @@ class IFLiveClient:
         payload = await self._request("GET", f"/live/aircraft/{aircraft_id}/position")
         return self._extract_dict_payload(payload)
 
+    async def get_aircraft_flights(
+        self,
+        aircraft_id: str,
+        *,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent flight history for an organization aircraft from IF v3."""
+        params: dict[str, Any] = {}
+        if page is not None:
+            params["page"] = page
+        if page_size is not None:
+            params["pageSize"] = page_size
+        payload = await self._request(
+            "GET",
+            f"/live/aircraft/{aircraft_id}/flights",
+            params=params or None,
+        )
+        return self._extract_list_payload(payload)
+
     async def list_organization_schedules(
         self,
         organization_id: str | None = None,

@@ -1736,3 +1736,215 @@ class TestSprint4SuiteAndBenchmark:
         assert apa.active_schedule is not None
         assert apa.active_schedule.id == "sched-takeoff"
         assert apa.active_schedule.status == "Takeoff"
+
+
+class TestTakeoffAndStoppedMonitorEnhancements:
+    """Tests for hangared/maintenance/parked flags, airport lookup, stopped refs, and events."""
+
+    async def test_parked_hangared_maintenance_and_airport_lookup(self) -> None:
+        aircraft_list = [
+            {"id": "ac-parked", "registration": "A7-PKD", "visibility": 1},
+            {"id": "ac-hangared", "registration": "A7-HNG", "visibility": 2},
+            {"id": "ac-maint", "registration": "A7-MNT", "visibility": 1},
+            {"id": "ac-far", "registration": "A7-FAR", "visibility": 1},
+        ]
+        v3_positions = {
+            "ac-parked": {
+                "id": "ac-parked",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 25.2731,
+                "longitude": 51.6081,
+                "updatedAt": "2026-12-24T10:00:00Z",
+            },
+            "ac-hangared": {
+                "id": "ac-hangared",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 25.2731,
+                "longitude": 51.6081,
+                "updatedAt": "2026-12-24T09:00:00Z",
+            },
+            "ac-maint": {
+                "id": "ac-maint",
+                "state": 5,  # Maintenance
+                "isOnGround": True,
+                "latitude": 25.2731,
+                "longitude": 51.6081,
+                "updatedAt": "2026-12-24T08:00:00Z",
+            },
+            "ac-far": {
+                "id": "ac-far",
+                "state": 1,
+                "isOnGround": True,
+                "latitude": 10.0,
+                "longitude": 10.0,
+                "updatedAt": "2026-12-24T07:00:00Z",
+            },
+        }
+        airport_coords = {
+            "OTHH": (25.2731, 51.6081),
+            "EGLL": (51.4700, -0.4543),
+        }
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft_list,
+            candidate_flights=[],
+            airport_coords=airport_coords,
+            v3_positions_by_aircraft=v3_positions,
+        )
+        by_id = {ac.aircraft_id: ac for ac in snapshot.aircraft}
+
+        assert by_id["ac-parked"].is_parked is True
+        assert by_id["ac-parked"].is_hangared is False
+        assert by_id["ac-parked"].v3_state == "OnGround"
+        assert by_id["ac-parked"].position_updated_at == datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC)
+        assert by_id["ac-parked"].nearest_airport_icao == "OTHH"
+
+        assert by_id["ac-hangared"].is_hangared is True
+        assert by_id["ac-hangared"].is_parked is False
+
+        assert by_id["ac-maint"].v3_state == "Maintenance"
+        assert by_id["ac-maint"].is_parked is False
+
+        assert by_id["ac-far"].is_parked is True
+        assert by_id["ac-far"].nearest_airport_icao is None
+
+    async def test_remembers_last_multiplayer_ref_for_stopped_breadcrumb(self) -> None:
+        service = LiveFleetService()
+        aircraft = [{"id": "ac-1", "registration": "A7-APA", "visibility": 1}]
+        t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC)
+        t1 = datetime(2026, 12, 24, 10, 10, 0, tzinfo=UTC)
+
+        # Cycle 1: aircraft is flying in multiplayer with sessionId + flightId
+        await service.fuse_fleet(
+            aircraft_list=aircraft,
+            candidate_flights=[
+                {
+                    "flightId": "ac-1",
+                    "sessionId": "sess-expert",
+                    "callsign": "QTR101",
+                    "userId": "pilot-1",
+                    "latitude": 35.0,
+                    "longitude": 40.0,
+                    "altitude": 36000.0,
+                    "speed": 460.0,
+                }
+            ],
+            now=t0,
+        )
+
+        fetched_refs: list[tuple[str, str]] = []
+
+        async def _mock_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+            fetched_refs.append((session_id, flight_id))
+            return [
+                {
+                    "latitude": 35.5,
+                    "longitude": 40.5,
+                    "altitude": 36000.0,
+                    "heading": 300.0,
+                    "date": "2026-12-24T10:05:00Z",
+                }
+            ]
+
+        # Cycle 2: disappears from multiplayer, v3 reports Stopped with NO flightId/sessionId
+        snapshot = await service.fuse_fleet(
+            aircraft_list=aircraft,
+            candidate_flights=[],
+            v3_positions_by_aircraft={
+                "ac-1": {
+                    "id": "ac-1",
+                    "state": 4,
+                    "isOnGround": False,
+                    "latitude": 35.4,
+                    "longitude": 40.4,
+                    "altitude": 36000.0,
+                    "updatedAt": "2026-12-24T10:06:00Z",
+                }
+            },
+            get_flight_route=_mock_route,
+            now=t1,
+        )
+
+        assert fetched_refs == [("sess-expert", "ac-1")]
+        ac = snapshot.aircraft[0]
+        assert ac.state == AircraftState.STOPPED
+        assert ac.stopped_at_tod is True
+        assert ac.stopped_since == datetime(2026, 12, 24, 10, 5, 0, tzinfo=UTC)
+
+    async def test_pass_0_stuck_in_multiplayer_with_v3_stopped_is_surfaced_as_stopped(
+        self,
+    ) -> None:
+        service = LiveFleetService()
+        t_now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
+        snapshot = await service.fuse_fleet(
+            aircraft_list=[{"id": "ac-stuck", "registration": "A7-STK", "visibility": 1}],
+            candidate_flights=[
+                {
+                    "flightId": "ac-stuck",
+                    "sessionId": "sess-1",
+                    "callsign": "QTR999",
+                    "userId": "pilot-1",
+                    "latitude": 48.0,
+                    "longitude": 11.0,
+                    "altitude": 38000.0,
+                    "speed": 0.0,
+                    "isOnGround": True,
+                }
+            ],
+            v3_positions_by_aircraft={
+                "ac-stuck": {
+                    "id": "ac-stuck",
+                    "state": 4,  # Stopped
+                    "isOnGround": False,
+                    "updatedAt": "2026-12-24T11:30:00Z",
+                }
+            },
+            now=t_now,
+        )
+
+        ac = snapshot.aircraft[0]
+        assert ac.state == AircraftState.STOPPED
+        assert ac.is_stopped is True
+        assert ac.is_parked is False
+        assert ac.v3_state == "Stopped"
+        assert ac.stopped_since == datetime(2026, 12, 24, 11, 30, 0, tzinfo=UTC)
+
+    async def test_active_schedule_tie_breaks_by_sequence_and_exposes_timestamps(self) -> None:
+        service = LiveFleetService()
+        snapshot = await service.fuse_fleet(
+            aircraft_list=[{"id": "ac-seq", "registration": "A7-SEQ", "visibility": 1}],
+            candidate_flights=[],
+            schedules_by_aircraft={
+                "ac-seq": [
+                    {
+                        "id": "sched-seq-2",
+                        "callsign": "QRV200",
+                        "status": 1,
+                        "sequence": 2,
+                        "isTimeless": False,
+                        "scheduledDepartureUtc": "2026-12-25T10:00:00Z",
+                        "crew": [],
+                    },
+                    {
+                        "id": "sched-seq-1",
+                        "callsign": "QRV100",
+                        "status": 1,
+                        "sequence": 1,
+                        "isTimeless": True,
+                        "actualDepartureUtc": "2026-12-24T09:00:00Z",
+                        "actualArrivalUtc": None,
+                        "updatedAt": "2026-12-24T09:01:00Z",
+                        "crew": [],
+                    },
+                ]
+            },
+        )
+        sched = snapshot.aircraft[0].active_schedule
+        assert sched is not None
+        assert sched.id == "sched-seq-1"
+        assert sched.sequence == 1
+        assert sched.is_timeless is True
+        assert sched.actual_departure_utc == datetime(2026, 12, 24, 9, 0, 0, tzinfo=UTC)
+        assert sched.updated_at == datetime(2026, 12, 24, 9, 1, 0, tzinfo=UTC)

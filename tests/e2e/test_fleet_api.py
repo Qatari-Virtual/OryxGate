@@ -1407,7 +1407,7 @@ class TestFleetEventsEndpoint:
         await warmer.stop()
         assert warmer.is_running is False
 
-    async def test_non_tod_stop_does_not_emit_stopped_tod_event(self) -> None:
+    async def test_non_tod_stop_emits_stopped_event(self) -> None:
         from app.services.fleet_fusion import FleetEventTracker
 
         tracker = FleetEventTracker()
@@ -1443,7 +1443,9 @@ class TestFleetEventsEndpoint:
                 generated_at=t1,
             )
         )
-        assert emitted == []
+        assert len(emitted) == 1
+        assert emitted[0].event_type.value == "STOPPED"
+        assert emitted[0].aircraft_id == "ac-non-tod"
 
 
 class TestFleetSchedulesEndpoints:
@@ -1592,3 +1594,152 @@ class TestFleetSchedulesEndpoints:
         )
         assert resp_missing.status_code == 404
         assert resp_missing.json()["error"]["code"] == "NOT_FOUND"
+
+    async def test_schedules_expose_timestamps_and_sort_by_aircraft_and_sequence(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_schedules_provider
+
+        class UnsortedProvider:
+            async def list_schedules(self) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "id": "s-b2",
+                        "aircraftId": "ac-b",
+                        "callsign": "QRV202",
+                        "status": 1,
+                        "sequence": 2,
+                        "isTimeless": False,
+                        "scheduledDepartureUtc": "2026-12-25T10:00:00Z",
+                    },
+                    {
+                        "id": "s-a2",
+                        "aircraftId": "ac-a",
+                        "callsign": "QRV102",
+                        "status": 1,
+                        "sequence": 2,
+                        "isTimeless": True,
+                        "updatedAt": "2026-12-24T12:00:00Z",
+                    },
+                    {
+                        "id": "s-a1",
+                        "aircraftId": "ac-a",
+                        "callsign": "QRV101",
+                        "status": 6,
+                        "sequence": 1,
+                        "isTimeless": True,
+                        "actualDepartureUtc": "2026-12-24T11:30:00Z",
+                        "actualArrivalUtc": None,
+                        "updatedAt": "2026-12-24T11:31:00Z",
+                    },
+                ]
+
+            async def list_roster(self) -> list[dict[str, Any]]:
+                return [
+                    {"id": "ac-a", "registration": "A7-AAA"},
+                    {"id": "ac-b", "registration": "A7-BBB"},
+                ]
+
+        test_app.dependency_overrides[get_fleet_schedules_provider] = lambda: UnsortedProvider()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        resp = await async_client.get("/api/v1/fleet/schedules", headers=headers)
+        assert resp.status_code == 200
+        schedules = resp.json()["data"]["schedules"]
+        assert [s["id"] for s in schedules] == ["s-a1", "s-a2", "s-b2"]
+        assert schedules[0]["is_timeless"] is True
+        assert schedules[0]["actual_departure_utc"] == "2026-12-24T11:30:00Z"
+        assert schedules[0]["updated_at"] == "2026-12-24T11:31:00Z"
+        assert schedules[2]["scheduled_departure_utc"] == "2026-12-25T10:00:00Z"
+
+
+class TestAircraftFlightsEndpoint:
+    """E2E tests for GET /api/v1/fleet/aircraft/{registration_or_id}/flights."""
+
+    async def test_aircraft_flights_requires_auth(self, async_client: AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/fleet/aircraft/A7-APA/flights")
+        assert resp.status_code == 401
+
+    async def test_aircraft_flights_cached_and_404(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_aircraft_flights_provider
+
+        calls = {"roster": 0, "flights": 0}
+
+        class MockFlightsProvider:
+            async def list_roster(self) -> list[dict[str, Any]]:
+                calls["roster"] += 1
+                return [{"id": "ac-apa", "registration": "A7-APA"}]
+
+            async def list_aircraft_flights(
+                self,
+                aircraft_id: str,
+                *,
+                page: int | None = None,
+                page_size: int | None = None,
+            ) -> list[dict[str, Any]]:
+                calls["flights"] += 1
+                assert aircraft_id == "ac-apa"
+                return [
+                    {
+                        "id": "flt-1",
+                        "callsign": "QRV101",
+                        "actualDepartureUtc": "2026-12-24T10:00:00Z",
+                        "actualArrivalUtc": None,
+                    }
+                ]
+
+        test_app.dependency_overrides[get_fleet_aircraft_flights_provider] = (
+            lambda: MockFlightsProvider()
+        )
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.get("/api/v1/fleet/aircraft/A7-APA/flights", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["data"]["aircraft_id"] == "ac-apa"
+        assert body["data"]["registration"] == "A7-APA"
+        assert body["data"]["count"] == 1
+        assert body["meta"]["cached"] is False
+        assert calls["flights"] == 1
+
+        resp2 = await async_client.get("/api/v1/fleet/aircraft/a7apa/flights", headers=headers)
+        assert resp2.status_code == 200
+        assert resp2.json()["meta"]["cached"] is True
+        assert calls["flights"] == 1
+
+        resp_missing = await async_client.get(
+            "/api/v1/fleet/aircraft/A7-MISSING/flights", headers=headers
+        )
+        assert resp_missing.status_code == 404
+
+
+class TestSharedAppDatabaseLifespan:
+    """Verify app lifespan shares a single DatabaseManager on app.state.db and closes on shutdown."""
+
+    async def test_lifespan_initializes_and_closes_shared_db(
+        self,
+        test_settings: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.main import create_app, lifespan
+        from app.upstream.database import DatabaseManager
+
+        closed_instances: list[DatabaseManager] = []
+        orig_close = DatabaseManager.close
+
+        async def _spy_close(self: DatabaseManager) -> None:
+            closed_instances.append(self)
+            await orig_close(self)
+
+        monkeypatch.setattr(DatabaseManager, "close", _spy_close)
+        app = create_app(settings=test_settings)
+        async with lifespan(app):
+            db = getattr(app.state, "db", None)
+            assert isinstance(db, DatabaseManager)
+        assert len(closed_instances) == 1
+        assert closed_instances[0] is app.state.db

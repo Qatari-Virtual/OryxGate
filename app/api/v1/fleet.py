@@ -26,7 +26,7 @@ from app.models.fleet import (
     ScheduleMetadata,
 )
 from app.models.health import ResponseMeta
-from app.models.oauth import IFLiveTokensModel
+from app.models.oauth import IFLiveTokensModel, normalize_utc_datetime
 from app.services.fleet_fusion import (
     FleetEvent,
     FleetEventTracker,
@@ -288,10 +288,33 @@ def get_server_token_provider(
     return provider
 
 
+def get_app_db(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DatabaseManager:
+    """Return the shared DatabaseManager pool bound to app.state."""
+    db: DatabaseManager | None = getattr(request.app.state, "db", None)
+    if db is None:
+        db = DatabaseManager(settings)
+        request.app.state.db = db
+    return db
+
+
+def _get_last_multiplayer_refs(request: Request) -> dict[str, tuple[str, str]]:
+    refs: dict[str, tuple[str, str]] | None = getattr(
+        request.app.state, "fleet_last_multiplayer_refs", None
+    )
+    if refs is None:
+        refs = {}
+        request.app.state.fleet_last_multiplayer_refs = refs
+    return refs
+
+
 def get_fleet_fetcher(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    db: Annotated[DatabaseManager, Depends(get_app_db)],
 ) -> FleetFetcher:
     """Build the default upstream live fleet fetcher using IFLiveClient and LiveFleetService."""
     cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
@@ -299,183 +322,180 @@ def get_fleet_fetcher(
         cooldowns = {}
         request.app.state.if_token_cooldowns = cooldowns
     server_token_provider = get_server_token_provider(request, settings)
+    last_multiplayer_refs = _get_last_multiplayer_refs(request)
 
     async def _fetch_live_fleet() -> LiveFleetSnapshot:
-        db = DatabaseManager(settings)
         await db.connect()
-        try:
-            tokens_model = IFLiveTokensModel(db)
-            token_manager = TokenManager(
-                tokens_model,
-                client_id=settings.if_client_id,
-                client_secret=(
-                    settings.if_client_secret.get_secret_value()
-                    if settings.if_client_secret is not None
-                    else None
-                ),
-                auth_base_url=settings.if_auth_base_url,
-                cooldowns=cooldowns,
+        tokens_model = IFLiveTokensModel(db)
+        token_manager = TokenManager(
+            tokens_model,
+            client_id=settings.if_client_id,
+            client_secret=(
+                settings.if_client_secret.get_secret_value()
+                if settings.if_client_secret is not None
+                else None
+            ),
+            auth_base_url=settings.if_auth_base_url,
+            cooldowns=cooldowns,
+        )
+        async with IFLiveClient(
+            token_manager,
+            organization_id=settings.if_organization_id,
+            server_token_provider=server_token_provider,
+        ) as if_client:
+            roster_res = await cache.get_or_fetch(
+                "upstream:v3:roster",
+                if_client.list_organization_aircraft,
+                ttl=max(300.0, float(settings.cache_ttl_roster)),
             )
-            async with IFLiveClient(
-                token_manager,
-                organization_id=settings.if_organization_id,
-                server_token_provider=server_token_provider,
-            ) as if_client:
-                roster_res = await cache.get_or_fetch(
-                    "upstream:v3:roster",
-                    if_client.list_organization_aircraft,
+            schedules_res = await cache.get_or_fetch(
+                "upstream:v3:schedules",
+                if_client.list_organization_schedules,
+                ttl=max(60.0, float(settings.cache_ttl_schedules)),
+            )
+            sessions_res = await cache.get_or_fetch(
+                "upstream:v2:sessions",
+                if_client.get_sessions,
+                ttl=max(600.0, float(settings.cache_ttl_sessions)),
+            )
+
+            aircraft_list: list[dict[str, Any]] = roster_res.value
+            schedules_list: list[dict[str, Any]] = schedules_res.value
+            sessions_list: list[dict[str, Any]] = sessions_res.value
+
+            known_org_member_ids: set[str] | None = None
+            try:
+                members_res = await cache.get_or_fetch(
+                    "upstream:v3:members",
+                    if_client.list_organization_members,
                     ttl=max(300.0, float(settings.cache_ttl_roster)),
                 )
-                schedules_res = await cache.get_or_fetch(
-                    "upstream:v3:schedules",
-                    if_client.list_organization_schedules,
-                    ttl=max(60.0, float(settings.cache_ttl_schedules)),
-                )
-                sessions_res = await cache.get_or_fetch(
-                    "upstream:v2:sessions",
-                    if_client.get_sessions,
-                    ttl=max(600.0, float(settings.cache_ttl_sessions)),
+                known_org_member_ids = {
+                    str(m["userId"])
+                    for m in members_res.value
+                    if isinstance(m, dict) and m.get("userId")
+                }
+            except Exception as exc:
+                logger.warning(
+                    "Unable to fetch organization members; proceeding without org member set: %s",
+                    exc,
                 )
 
-                aircraft_list: list[dict[str, Any]] = roster_res.value
-                schedules_list: list[dict[str, Any]] = schedules_res.value
-                sessions_list: list[dict[str, Any]] = sessions_res.value
+            schedules_by_aircraft: dict[str, list[dict[str, Any]]] = {}
+            for sched in schedules_list:
+                ac_id = str(sched.get("aircraftId") or sched.get("aircraft_id") or "")
+                if ac_id:
+                    schedules_by_aircraft.setdefault(ac_id, []).append(sched)
 
-                known_org_member_ids: set[str] | None = None
+            # Fetch multiplayer flights before per-aircraft /position calls so
+            # live flight matching is never starved by position burst rate limits.
+            candidate_flights: list[dict[str, Any]] = []
+            for session in sessions_list:
+                session_id = str(session.get("id") or session.get("sessionId") or "")
+                if not session_id:
+                    continue
+                session_name = session.get("name")
+
+                async def _fetch_session_flights(
+                    sid: str = session_id,
+                ) -> list[dict[str, Any]]:
+                    return await if_client.get_flights(sid)
+
                 try:
-                    members_res = await cache.get_or_fetch(
-                        "upstream:v3:members",
-                        if_client.list_organization_members,
-                        ttl=max(300.0, float(settings.cache_ttl_roster)),
+                    flights_res = await cache.get_or_fetch(
+                        f"upstream:v2:flights:{session_id}",
+                        _fetch_session_flights,
+                        ttl=max(
+                            MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights)
+                        ),
                     )
-                    known_org_member_ids = {
-                        str(m["userId"])
-                        for m in members_res.value
-                        if isinstance(m, dict) and m.get("userId")
-                    }
                 except Exception as exc:
                     logger.warning(
-                        "Unable to fetch organization members; proceeding without org member set: %s",
+                        "Failed to fetch flights for session %s (%s): %s",
+                        session_id,
+                        session_name,
                         exc,
                     )
+                    continue
+                for flt in flights_res.value:
+                    enriched = dict(flt)
+                    if "sessionId" not in enriched and "session_id" not in enriched:
+                        enriched["sessionId"] = session_id
+                    if session_name and "sessionName" not in enriched and "session_name" not in enriched:
+                        enriched["sessionName"] = session_name
+                    candidate_flights.append(enriched)
 
-                schedules_by_aircraft: dict[str, list[dict[str, Any]]] = {}
-                for sched in schedules_list:
-                    ac_id = str(sched.get("aircraftId") or sched.get("aircraft_id") or "")
-                    if ac_id:
-                        schedules_by_aircraft.setdefault(ac_id, []).append(sched)
+            service = LiveFleetService(last_multiplayer_refs=last_multiplayer_refs)
+            matched_p0, claimed_p0 = service.run_pass_0(
+                aircraft_list=aircraft_list,
+                candidate_flights=candidate_flights,
+            )
+            matched_p1, _claimed_p1 = service.run_pass_1(
+                aircraft_list=aircraft_list,
+                candidate_flights=candidate_flights,
+                schedules_by_aircraft=schedules_by_aircraft,
+                known_org_member_ids=known_org_member_ids,
+                already_matched_aircraft=matched_p0,
+                claimed_v2_flight_ids=claimed_p0,
+            )
 
-                # Fetch multiplayer flights before per-aircraft /position calls so
-                # live flight matching is never starved by position burst rate limits.
-                candidate_flights: list[dict[str, Any]] = []
-                for session in sessions_list:
-                    session_id = str(session.get("id") or session.get("sessionId") or "")
-                    if not session_id:
-                        continue
-                    session_name = session.get("name")
+            pos_semaphore = asyncio.Semaphore(4)
 
-                    async def _fetch_session_flights(
-                        sid: str = session_id,
-                    ) -> list[dict[str, Any]]:
-                        return await if_client.get_flights(sid)
+            async def _fetch_position_for_aircraft(
+                ac: dict[str, Any],
+            ) -> tuple[str, dict[str, Any] | None]:
+                ac_id = str(ac.get("id") or ac.get("aircraft_id") or "")
+                if not ac_id or ac_id in matched_p1:
+                    return ac_id, None
+                vis = ac.get("visibility")
+                if vis == 2 or str(vis).strip().upper() in ("2", "HANGARED"):
+                    return ac_id, None
 
-                    try:
-                        flights_res = await cache.get_or_fetch(
-                            f"upstream:v2:flights:{session_id}",
-                            _fetch_session_flights,
-                            ttl=max(
-                                MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights)
-                            ),
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to fetch flights for session %s (%s): %s",
-                            session_id,
-                            session_name,
-                            exc,
-                        )
-                        continue
-                    for flt in flights_res.value:
-                        enriched = dict(flt)
-                        if "sessionId" not in enriched and "session_id" not in enriched:
-                            enriched["sessionId"] = session_id
-                        if session_name and "sessionName" not in enriched and "session_name" not in enriched:
-                            enriched["sessionName"] = session_name
-                        candidate_flights.append(enriched)
+                async def _get_pos(aid: str = ac_id) -> dict[str, Any]:
+                    async with pos_semaphore:
+                        return await if_client.get_aircraft_position(aid)
 
-                service = LiveFleetService()
-                matched_p0, claimed_p0 = service.run_pass_0(
-                    aircraft_list=aircraft_list,
-                    candidate_flights=candidate_flights,
-                )
-                matched_p1, _claimed_p1 = service.run_pass_1(
-                    aircraft_list=aircraft_list,
-                    candidate_flights=candidate_flights,
-                    schedules_by_aircraft=schedules_by_aircraft,
-                    known_org_member_ids=known_org_member_ids,
-                    already_matched_aircraft=matched_p0,
-                    claimed_v2_flight_ids=claimed_p0,
-                )
-
-                pos_semaphore = asyncio.Semaphore(4)
-
-                async def _fetch_position_for_aircraft(
-                    ac: dict[str, Any],
-                ) -> tuple[str, dict[str, Any] | None]:
-                    ac_id = str(ac.get("id") or ac.get("aircraft_id") or "")
-                    if not ac_id or ac_id in matched_p1:
-                        return ac_id, None
-                    vis = ac.get("visibility")
-                    if vis == 2 or str(vis).strip().upper() in ("2", "HANGARED"):
-                        return ac_id, None
-
-                    async def _get_pos(aid: str = ac_id) -> dict[str, Any]:
-                        async with pos_semaphore:
-                            return await if_client.get_aircraft_position(aid)
-
-                    try:
-                        pos_res = await cache.get_or_fetch(
-                            f"upstream:v3:position:{ac_id}",
-                            _get_pos,
-                            ttl=max(30.0, float(settings.cache_ttl_positions)),
-                        )
-                        return ac_id, pos_res.value
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to fetch v3 position for aircraft %s: %s",
-                            ac_id,
-                            exc,
-                        )
-                        return ac_id, None
-
-                pos_results = await asyncio.gather(
-                    *(_fetch_position_for_aircraft(ac) for ac in aircraft_list)
-                )
-                v3_positions_by_aircraft: dict[str, dict[str, Any]] = {
-                    ac_id: pos for ac_id, pos in pos_results if ac_id and pos is not None
-                }
-
-                async def _cached_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
-                    async def _fetch_route() -> list[dict[str, Any]]:
-                        return await if_client.get_flight_route(session_id, flight_id)
-
-                    route_res = await cache.get_or_fetch(
-                        f"upstream:v2:route:{session_id}:{flight_id}",
-                        _fetch_route,
-                        ttl=max(60.0, float(settings.cache_ttl_route)),
+                try:
+                    pos_res = await cache.get_or_fetch(
+                        f"upstream:v3:position:{ac_id}",
+                        _get_pos,
+                        ttl=max(30.0, float(settings.cache_ttl_positions)),
                     )
-                    return list(route_res.value)
+                    return ac_id, pos_res.value
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch v3 position for aircraft %s: %s",
+                        ac_id,
+                        exc,
+                    )
+                    return ac_id, None
 
-                return await service.fuse_fleet(
-                    aircraft_list=aircraft_list,
-                    candidate_flights=candidate_flights,
-                    schedules_by_aircraft=schedules_by_aircraft,
-                    known_org_member_ids=known_org_member_ids,
-                    v3_positions_by_aircraft=v3_positions_by_aircraft,
-                    get_flight_route=_cached_route,
+            pos_results = await asyncio.gather(
+                *(_fetch_position_for_aircraft(ac) for ac in aircraft_list)
+            )
+            v3_positions_by_aircraft: dict[str, dict[str, Any]] = {
+                ac_id: pos for ac_id, pos in pos_results if ac_id and pos is not None
+            }
+
+            async def _cached_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                async def _fetch_route() -> list[dict[str, Any]]:
+                    return await if_client.get_flight_route(session_id, flight_id)
+
+                route_res = await cache.get_or_fetch(
+                    f"upstream:v2:route:{session_id}:{flight_id}",
+                    _fetch_route,
+                    ttl=max(60.0, float(settings.cache_ttl_route)),
                 )
-        finally:
-            await db.close()
+                return list(route_res.value)
+
+            return await service.fuse_fleet(
+                aircraft_list=aircraft_list,
+                candidate_flights=candidate_flights,
+                schedules_by_aircraft=schedules_by_aircraft,
+                known_org_member_ids=known_org_member_ids,
+                v3_positions_by_aircraft=v3_positions_by_aircraft,
+                get_flight_route=_cached_route,
+            )
 
     return _fetch_live_fleet
 
@@ -749,39 +769,37 @@ class _DefaultFleetClaimProvider:
         settings: Settings,
         cache: AsyncTTLCache,
         fleet_fetcher: FleetFetcher,
+        db: DatabaseManager,
         cooldowns: dict[int, float] | None = None,
     ) -> None:
         self._settings = settings
         self._cache = cache
         self._fleet_fetcher = fleet_fetcher
+        self._db = db
         self._cooldowns = cooldowns
 
     async def _run_with_client(
         self,
         fn: Callable[[IFLiveClient], Awaitable[Any]],
     ) -> Any:
-        db = DatabaseManager(self._settings)
-        await db.connect()
-        try:
-            tokens_model = IFLiveTokensModel(db)
-            token_manager = TokenManager(
-                tokens_model,
-                client_id=self._settings.if_client_id,
-                client_secret=(
-                    self._settings.if_client_secret.get_secret_value()
-                    if self._settings.if_client_secret is not None
-                    else None
-                ),
-                auth_base_url=self._settings.if_auth_base_url,
-                cooldowns=self._cooldowns,
-            )
-            async with IFLiveClient(
-                token_manager,
-                organization_id=self._settings.if_organization_id,
-            ) as if_client:
-                return await fn(if_client)
-        finally:
-            await db.close()
+        await self._db.connect()
+        tokens_model = IFLiveTokensModel(self._db)
+        token_manager = TokenManager(
+            tokens_model,
+            client_id=self._settings.if_client_id,
+            client_secret=(
+                self._settings.if_client_secret.get_secret_value()
+                if self._settings.if_client_secret is not None
+                else None
+            ),
+            auth_base_url=self._settings.if_auth_base_url,
+            cooldowns=self._cooldowns,
+        )
+        async with IFLiveClient(
+            token_manager,
+            organization_id=self._settings.if_organization_id,
+        ) as if_client:
+            return await fn(if_client)
 
     async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState | None:
         ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(self._settings.cache_ttl_flights))
@@ -870,6 +888,7 @@ def get_fleet_claim_provider(
     settings: Annotated[Settings, Depends(get_settings)],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
     fleet_fetcher: Annotated[FleetFetcher, Depends(get_fleet_fetcher)],
+    db: Annotated[DatabaseManager, Depends(get_app_db)],
 ) -> FleetClaimProvider:
     """FastAPI dependency returning the aircraft claim/release provider."""
     cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
@@ -880,6 +899,7 @@ def get_fleet_claim_provider(
         settings=settings,
         cache=cache,
         fleet_fetcher=fleet_fetcher,
+        db=db,
         cooldowns=cooldowns,
     )
 
@@ -1080,7 +1100,7 @@ async def get_fleet_events(
     ] = None,
     event_type: Annotated[
         FleetEventType | None,
-        Query(description="Filter by TAKEOFF, LANDING, STOPPED_TOD, or RESUMED"),
+        Query(description="Filter by TAKEOFF, LANDING, STOPPED, STOPPED_TOD, or RESUMED"),
     ] = None,
     limit: Annotated[
         int,
@@ -1122,10 +1142,12 @@ class _DefaultFleetSchedulesProvider:
         self,
         *,
         settings: Settings,
+        db: DatabaseManager,
         server_token_provider: ServerTokenProvider | None = None,
         cooldowns: dict[int, float] | None = None,
     ) -> None:
         self._settings = settings
+        self._db = db
         self._server_token_provider = server_token_provider
         self._cooldowns = cooldowns
 
@@ -1133,29 +1155,25 @@ class _DefaultFleetSchedulesProvider:
         self,
         fn: Callable[[IFLiveClient], Awaitable[list[dict[str, Any]]]],
     ) -> list[dict[str, Any]]:
-        db = DatabaseManager(self._settings)
-        await db.connect()
-        try:
-            tokens_model = IFLiveTokensModel(db)
-            token_manager = TokenManager(
-                tokens_model,
-                client_id=self._settings.if_client_id,
-                client_secret=(
-                    self._settings.if_client_secret.get_secret_value()
-                    if self._settings.if_client_secret is not None
-                    else None
-                ),
-                auth_base_url=self._settings.if_auth_base_url,
-                cooldowns=self._cooldowns,
-            )
-            async with IFLiveClient(
-                token_manager,
-                organization_id=self._settings.if_organization_id,
-                server_token_provider=self._server_token_provider,
-            ) as if_client:
-                return await fn(if_client)
-        finally:
-            await db.close()
+        await self._db.connect()
+        tokens_model = IFLiveTokensModel(self._db)
+        token_manager = TokenManager(
+            tokens_model,
+            client_id=self._settings.if_client_id,
+            client_secret=(
+                self._settings.if_client_secret.get_secret_value()
+                if self._settings.if_client_secret is not None
+                else None
+            ),
+            auth_base_url=self._settings.if_auth_base_url,
+            cooldowns=self._cooldowns,
+        )
+        async with IFLiveClient(
+            token_manager,
+            organization_id=self._settings.if_organization_id,
+            server_token_provider=self._server_token_provider,
+        ) as if_client:
+            return await fn(if_client)
 
     async def list_schedules(self) -> list[dict[str, Any]]:
         return await self._run_with_client(lambda client: client.list_organization_schedules())
@@ -1167,6 +1185,7 @@ class _DefaultFleetSchedulesProvider:
 def get_fleet_schedules_provider(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[DatabaseManager, Depends(get_app_db)],
 ) -> FleetSchedulesProvider:
     """FastAPI dependency returning the organization schedules/roster provider."""
     cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
@@ -1176,6 +1195,7 @@ def get_fleet_schedules_provider(
     server_token_provider = get_server_token_provider(request, settings)
     return _DefaultFleetSchedulesProvider(
         settings=settings,
+        db=db,
         server_token_provider=server_token_provider,
         cooldowns=cooldowns,
     )
@@ -1186,6 +1206,25 @@ def _extract_schedule_opt_str(record: dict[str, Any], *keys: str) -> str | None:
         val = record.get(key)
         if val is not None and str(val).strip():
             return str(val).strip()
+    return None
+
+
+def _extract_schedule_opt_bool(record: dict[str, Any], *keys: str) -> bool | None:
+    for key in keys:
+        if key in record and record[key] is not None:
+            return bool(record[key])
+    return None
+
+
+def _extract_schedule_opt_datetime(record: dict[str, Any], *keys: str) -> datetime | None:
+    for key in keys:
+        val = record.get(key)
+        if val is None:
+            continue
+        try:
+            return normalize_utc_datetime(val)
+        except (TypeError, ValueError):
+            continue
     return None
 
 
@@ -1247,8 +1286,25 @@ def _build_organization_schedule_items(
                 is_assigned=is_assigned,
                 crew=crew,
                 sequence=sequence,
+                is_timeless=_extract_schedule_opt_bool(sched, "isTimeless", "is_timeless"),
+                scheduled_departure_utc=_extract_schedule_opt_datetime(
+                    sched, "scheduledDepartureUtc", "scheduled_departure_utc"
+                ),
+                actual_departure_utc=_extract_schedule_opt_datetime(
+                    sched, "actualDepartureUtc", "actual_departure_utc"
+                ),
+                actual_arrival_utc=_extract_schedule_opt_datetime(
+                    sched, "actualArrivalUtc", "actual_arrival_utc"
+                ),
+                updated_at=_extract_schedule_opt_datetime(sched, "updatedAt", "updated_at"),
             )
         )
+    items.sort(
+        key=lambda item: (
+            item.aircraft_id or "",
+            item.sequence if item.sequence is not None else float("inf"),
+        )
+    )
     return items
 
 
@@ -1385,4 +1441,182 @@ async def get_aircraft_schedules(
         success=True,
         data=FleetSchedulesData(count=len(items), schedules=items),
         meta=_build_meta(request, schedules_res),
+    )
+
+
+class AircraftFlightsData(BaseModel):
+    """Payload data for GET /api/v1/fleet/aircraft/{registration_or_id}/flights."""
+
+    aircraft_id: str = Field(..., description="Organization aircraft UUID")
+    registration: str = Field(..., description="Airframe registration")
+    count: int = Field(..., ge=0, description="Number of flight log entries returned")
+    flights: list[dict[str, Any]] = Field(
+        default_factory=list, description="Raw IF v3 aircraft flight log entries"
+    )
+
+
+class AircraftFlightsResponse(BaseModel):
+    """Standard response envelope for GET /api/v1/fleet/aircraft/{registration_or_id}/flights."""
+
+    success: bool = Field(default=True, description="Request execution success flag")
+    data: AircraftFlightsData = Field(..., description="Aircraft flight history payload")
+    meta: ResponseMeta = Field(..., description="Response metadata and cache status")
+
+
+class FleetAircraftFlightsProvider(Protocol):
+    """Provider interface for fetching roster and IF v3 per-aircraft flight logs."""
+
+    async def list_roster(self) -> list[dict[str, Any]]: ...
+
+    async def list_aircraft_flights(
+        self,
+        aircraft_id: str,
+        *,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+class _DefaultFleetAircraftFlightsProvider:
+    """Default IFLiveClient-backed provider for IF v3 /live/aircraft/{id}/flights."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: DatabaseManager,
+        server_token_provider: ServerTokenProvider | None = None,
+        cooldowns: dict[int, float] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._db = db
+        self._server_token_provider = server_token_provider
+        self._cooldowns = cooldowns
+
+    async def _run_with_client(
+        self,
+        fn: Callable[[IFLiveClient], Awaitable[list[dict[str, Any]]]],
+    ) -> list[dict[str, Any]]:
+        await self._db.connect()
+        tokens_model = IFLiveTokensModel(self._db)
+        token_manager = TokenManager(
+            tokens_model,
+            client_id=self._settings.if_client_id,
+            client_secret=(
+                self._settings.if_client_secret.get_secret_value()
+                if self._settings.if_client_secret is not None
+                else None
+            ),
+            auth_base_url=self._settings.if_auth_base_url,
+            cooldowns=self._cooldowns,
+        )
+        async with IFLiveClient(
+            token_manager,
+            organization_id=self._settings.if_organization_id,
+            server_token_provider=self._server_token_provider,
+        ) as if_client:
+            return await fn(if_client)
+
+    async def list_roster(self) -> list[dict[str, Any]]:
+        return await self._run_with_client(lambda client: client.list_organization_aircraft())
+
+    async def list_aircraft_flights(
+        self,
+        aircraft_id: str,
+        *,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._run_with_client(
+            lambda client: client.get_aircraft_flights(
+                aircraft_id, page=page, page_size=page_size
+            )
+        )
+
+
+def get_fleet_aircraft_flights_provider(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[DatabaseManager, Depends(get_app_db)],
+) -> FleetAircraftFlightsProvider:
+    """FastAPI dependency returning the aircraft flight history provider."""
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
+    server_token_provider = get_server_token_provider(request, settings)
+    return _DefaultFleetAircraftFlightsProvider(
+        settings=settings,
+        db=db,
+        server_token_provider=server_token_provider,
+        cooldowns=cooldowns,
+    )
+
+
+@router.get(
+    "/aircraft/{registration_or_id}/flights",
+    response_model=AircraftFlightsResponse,
+    summary="Aircraft Flight History",
+    description=(
+        "Return recent IF v3 flight logs for an organization aircraft "
+        "(cached 60s, never stored in MySQL)."
+    ),
+)
+async def get_aircraft_flights(
+    registration_or_id: str,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(get_current_token)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[
+        FleetAircraftFlightsProvider, Depends(get_fleet_aircraft_flights_provider)
+    ],
+    page: Annotated[int | None, Query(ge=1, description="Optional IF v3 page number")] = None,
+    page_size: Annotated[
+        int | None, Query(ge=1, le=100, description="Optional IF v3 page size")
+    ] = None,
+) -> AircraftFlightsResponse:
+    """Return cached IF v3 flight log for a single organization aircraft."""
+    roster_res = await cache.get_or_fetch(
+        "upstream:v3:roster",
+        provider.list_roster,
+        ttl=max(300.0, float(settings.cache_ttl_roster)),
+    )
+    aircraft_id = _resolve_aircraft_id_from_roster(roster_res.value, registration_or_id)
+    if aircraft_id is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    registration = next(
+        (
+            _extract_schedule_opt_str(ac, "registration")
+            for ac in roster_res.value
+            if isinstance(ac, dict)
+            and _extract_schedule_opt_str(ac, "id", "aircraft_id") == aircraft_id
+        ),
+        None,
+    ) or aircraft_id
+
+    cache_key = f"upstream:v3:aircraft_flights:{aircraft_id}:{page or 'default'}:{page_size or 'default'}"
+
+    async def _fetch_flights() -> list[dict[str, Any]]:
+        return await provider.list_aircraft_flights(aircraft_id, page=page, page_size=page_size)
+
+    flights_res = await cache.get_or_fetch(
+        cache_key,
+        _fetch_flights,
+        ttl=60.0,
+    )
+    flights = list(flights_res.value)
+    return AircraftFlightsResponse(
+        success=True,
+        data=AircraftFlightsData(
+            aircraft_id=aircraft_id,
+            registration=registration,
+            count=len(flights),
+            flights=flights,
+        ),
+        meta=_build_meta(request, flights_res),
     )

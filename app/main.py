@@ -21,6 +21,7 @@ from app.api.v1 import v1_router
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
 from app.identity.main import create_identity_app
+from app.upstream.database import DatabaseManager
 
 logger = logging.getLogger("oryxgate.http")
 
@@ -81,10 +82,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan manager for startup and shutdown hooks."""
     if not hasattr(app.state, "start_time") or app.state.start_time is None:
         app.state.start_time = time.monotonic()
+    settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+    if not isinstance(getattr(app.state, "db", None), DatabaseManager):
+        app.state.db = DatabaseManager(settings_provider())
     yield
     warmer = getattr(app.state, "fleet_warmer", None)
     if warmer is not None:
         await warmer.stop()
+    db: DatabaseManager | None = getattr(app.state, "db", None)
+    if db is not None:
+        await db.close()
     identity: FastAPI | None = app.state.identity_app
     if identity is not None:
         # Mounted apps get no lifespan events of their own.

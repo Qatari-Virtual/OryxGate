@@ -84,6 +84,7 @@ Infinite Flight v3 returns a `429` status when throttled. The response body cont
   - `GET /live/organizations/{organization_id}/aircraft` (`list_organization_aircraft`, scope `live:aircraft.read`)
   - `GET /live/organizations/{organization_id}/members` (`list_organization_members`, scope `live:members.read`)
   - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`, scope `live:aircraft.read`)
+  - `GET /live/aircraft/{aircraft_id}/flights` (`get_aircraft_flights`, scope `live:aircraft.read`, optional `page` / `pageSize`, cached 60s, never stored in MySQL)
   - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`, scope `live:schedules.read`, paginated `Page` of `Schedule`, auto-paginates when `page` is omitted)
 - **Public Data Endpoints (User Token or Server-to-Server, No Scope Required):**
   - `GET /sessions` (`get_sessions`)
