@@ -1592,3 +1592,71 @@ class TestFleetSchedulesEndpoints:
         )
         assert resp_missing.status_code == 404
         assert resp_missing.json()["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize(
+    ("state", "crew", "status", "fails", "expected"),
+    [
+        (AircraftState.STOPPED, ["old"], "InFlight", False, 200),
+        (AircraftState.IN_FLIGHT, ["old"], "InFlight", False, 409),
+        (AircraftState.STOPPED, ["old"], "Scheduled", False, 409),
+        (AircraftState.STOPPED, ["someone-else"], "InFlight", False, 409),
+        (AircraftState.STOPPED, ["old"], "InFlight", True, 502),
+    ],
+)
+async def test_takeover_of_a_stopped_flight(
+    test_app: FastAPI,
+    async_client: AsyncClient,
+    state: AircraftState,
+    crew: list[str],
+    status: str,
+    fails: bool,
+    expected: int,
+) -> None:
+    from app.api.v1.fleet import get_fleet_claim_provider
+    from app.core.exceptions import IFLiveRateLimitError
+
+    aircraft = LiveAircraftState(
+        aircraft_id="ac-1",
+        registration="A7-APA",
+        state=state,
+        is_on_ground=False,
+        is_stopped=state == AircraftState.STOPPED,
+        pilot=PilotMetadata(user_id="old"),
+        active_schedule=ScheduleMetadata(
+            id="sched-1",
+            callsign="QRV1",
+            status=status,
+            crew=[PilotMetadata(user_id=user) for user in crew],
+        ),
+    )
+    calls: list[tuple[str, str]] = []
+
+    class Provider:
+        async def resolve_aircraft(self, registration_or_id: str) -> LiveAircraftState:
+            return aircraft
+
+        async def get_schedule_crew(self, aircraft_id: str, schedule_id: str) -> set[str]:
+            return set(crew)
+
+        async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+            calls.append(("assign", pilot_if_user_id))
+            if fails and pilot_if_user_id == "new":
+                raise IFLiveRateLimitError("Infinite Flight v3 rate limit exceeded")
+
+        async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+            calls.append(("remove", pilot_if_user_id))
+
+    test_app.dependency_overrides[get_fleet_claim_provider] = lambda: Provider()
+    response = await async_client.post(
+        "/api/v1/fleet/aircraft/A7-APA/takeover",
+        headers={"Authorization": "Bearer gw_test_token_alpha"},
+        json={"pilot_if_user_id": "new"},
+    )
+
+    if fails:
+        assert response.status_code >= 400
+        assert calls == [("remove", "old"), ("assign", "new"), ("assign", "old")]
+    else:
+        assert response.status_code == expected
+        assert calls == ([("remove", "old"), ("assign", "new")] if expected == 200 else [])
