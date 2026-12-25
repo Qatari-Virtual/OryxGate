@@ -381,6 +381,17 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 }
 ```
 
+#### `POST /api/v1/fleet/aircraft/{registration_or_id}/takeover`
+Hands a flight that is stopped in the air to another pilot: removes the current crew from the schedule in progress and assigns the new pilot.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:** `{ "pilot_if_user_id": "<IF user UUID>" }`
+- **Response (200 OK):** `data` is `{ aircraft_id, registration, schedule_id, assigned_pilot_if_user_id, status: "TAKEN_OVER" }`.
+- **Error Responses:**
+  - `404 NOT_FOUND`: unknown aircraft.
+  - `409 CONFLICT`: the aircraft is not stopped in the air (resumed or landed); it has no schedule in flight; or the flight was already taken over (the schedule has crew and the last pilot is not among them).
+- If assigning the new pilot fails, the removed crew is put back.
+- How long a flight must have been stopped is the caller's policy (OryxOps requires 6 hours).
+
 #### `GET /api/v1/fleet/schedules`
 Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, and `crew`.
 - **Auth Required:** Yes (`read` scope)

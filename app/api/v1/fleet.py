@@ -690,6 +690,12 @@ class ClaimAircraftResponse(BaseModel):
     meta: ResponseMeta
 
 
+class TakeoverAircraftRequest(BaseModel):
+    """Request body for POST /api/v1/fleet/aircraft/{registration_or_id}/takeover."""
+
+    pilot_if_user_id: str = Field(..., min_length=1, description="Infinite Flight user UUID")
+
+
 class ReleaseAircraftRequest(BaseModel):
     """Request body for POST /api/v1/fleet/aircraft/{registration_or_id}/release."""
 
@@ -985,6 +991,78 @@ async def claim_aircraft(
             schedule_id=schedule_id,
             assigned_pilot_if_user_id=body.pilot_if_user_id,
             status="CLAIMED",
+        ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
+    )
+
+
+@router.post(
+    "/aircraft/{registration_or_id}/takeover",
+    response_model=ClaimAircraftResponse,
+    summary="Take Over A Stopped Flight",
+    description="Replace the crew of a flight stopped in the air (requires write scope).",
+)
+async def takeover_aircraft(
+    registration_or_id: str,
+    body: TakeoverAircraftRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+) -> ClaimAircraftResponse:
+    """Hand a stopped flight to another pilot."""
+    aircraft = await provider.resolve_aircraft(registration_or_id)
+    if aircraft is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    def conflict(detail: str) -> HTTPException:
+        return HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=detail)
+
+    if aircraft.state != AircraftState.STOPPED:
+        raise conflict(f"Aircraft '{aircraft.registration}' is not stopped in the air.")
+    schedule = aircraft.active_schedule
+    flying = (schedule.status or "").replace("_", "").lower() if schedule else ""
+    if schedule is None or schedule.id is None or flying not in ("inflight", "diverted"):
+        raise conflict(f"Aircraft '{aircraft.registration}' has no flight in progress.")
+
+    crew = await provider.get_schedule_crew(aircraft.aircraft_id, schedule.id)
+    crew = crew if crew is not None else {member.user_id for member in schedule.crew}
+    # A crew without the last pilot means someone already took the flight over.
+    if crew and aircraft.pilot is not None and aircraft.pilot.user_id not in crew:
+        raise conflict(f"Flight on '{aircraft.registration}' was already taken over.")
+
+    removed: list[str] = []
+    try:
+        for member in sorted(crew - {body.pilot_if_user_id}):
+            await provider.remove_crew(schedule.id, member)
+            removed.append(member)
+        if body.pilot_if_user_id not in crew:
+            await provider.assign_crew(schedule.id, body.pilot_if_user_id)
+    except Exception:
+        for member in removed:
+            try:
+                await provider.assign_crew(schedule.id, member)
+            except Exception:
+                logger.exception("Could not restore crew %s on schedule %s", member, schedule.id)
+        raise
+    finally:
+        cache.invalidate("upstream:v3:schedules")
+        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+    return ClaimAircraftResponse(
+        success=True,
+        data=ClaimAircraftData(
+            aircraft_id=aircraft.aircraft_id,
+            registration=aircraft.registration,
+            schedule_id=schedule.id,
+            assigned_pilot_if_user_id=body.pilot_if_user_id,
+            status="TAKEN_OVER",
         ),
         meta=ResponseMeta(
             timestamp=current_iso_timestamp(),
