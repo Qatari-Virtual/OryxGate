@@ -44,6 +44,7 @@ LIVE_SNAPSHOT_CACHE_KEY = "fleet:live:snapshot"
 logger = logging.getLogger("oryxgate.api.fleet")
 FORCE_REFRESH_DEBOUNCE_SECONDS = 15.0
 MIN_LIVE_FLIGHTS_TTL_SECONDS = 20.0
+PARKED_ROUTE_TTL_SECONDS = 600.0
 WARMER_IDLE_TIMEOUT_SECONDS = 180.0
 
 FleetFetcher = Callable[[], Awaitable[LiveFleetSnapshot]]
@@ -466,6 +467,18 @@ def get_fleet_fetcher(
                     )
                     return list(route_res.value)
 
+                # A parked aircraft's track no longer changes, so it can be kept much longer.
+                async def _parked_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                    async def _fetch_route() -> list[dict[str, Any]]:
+                        return await if_client.get_flight_route(session_id, flight_id)
+
+                    route_res = await cache.get_or_fetch(
+                        f"upstream:v2:parked-route:{session_id}:{flight_id}",
+                        _fetch_route,
+                        ttl=PARKED_ROUTE_TTL_SECONDS,
+                    )
+                    return list(route_res.value)
+
                 return await service.fuse_fleet(
                     aircraft_list=aircraft_list,
                     candidate_flights=candidate_flights,
@@ -473,6 +486,7 @@ def get_fleet_fetcher(
                     known_org_member_ids=known_org_member_ids,
                     v3_positions_by_aircraft=v3_positions_by_aircraft,
                     get_flight_route=_cached_route,
+                    get_parked_route=_parked_route,
                 )
         finally:
             await db.close()

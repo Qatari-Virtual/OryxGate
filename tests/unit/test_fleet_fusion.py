@@ -1777,3 +1777,75 @@ class TestOnGroundSince:
         )
 
         assert state.on_ground_since is None
+
+
+class TestOnGroundSinceOfConnectedAircraft:
+    """Parked aircraft stay in the live flights feed, so their track says when they came to rest."""
+
+    async def _fuse(
+        self, points: list[dict[str, Any]] | Exception, *, on_ground: bool = True
+    ) -> tuple[Any, list[tuple[str, str]]]:
+        calls: list[tuple[str, str]] = []
+
+        async def track(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+            calls.append((session_id, flight_id))
+            if isinstance(points, Exception):
+                raise points
+            return points
+
+        snapshot = await LiveFleetService().fuse_fleet(
+            aircraft_list=[{"id": "ac-1", "registration": "A7-APA"}],
+            candidate_flights=[
+                {
+                    "flightId": "ac-1",
+                    "sessionId": "sess",
+                    "latitude": 25.27,
+                    "longitude": 51.61,
+                    "isOnGround": on_ground,
+                    "speed": 0.0 if on_ground else 450.0,
+                }
+            ],
+            get_parked_route=track,
+        )
+        return snapshot.aircraft[0], calls
+
+    @staticmethod
+    def _point(clock: str, speed: float) -> dict[str, Any]:
+        return {"date": f"2026-12-03T{clock}Z", "groundSpeed": speed}
+
+    async def test_uses_the_start_of_the_final_standstill(self) -> None:
+        state, calls = await self._fuse(
+            [
+                self._point("08:00:00", 450.0),
+                self._point("09:00:00", 12.0),
+                self._point("09:10:00", 0.0),
+                self._point("11:00:00", 0.2),
+            ]
+        )
+
+        assert state.on_ground_since == datetime(2026, 12, 3, 9, 10, tzinfo=UTC)
+        assert calls == [("sess", "ac-1")]
+
+    async def test_a_track_that_never_moves_counts_from_its_first_point(self) -> None:
+        state, _ = await self._fuse(
+            [self._point("09:10:00", 0.0), self._point("11:00:00", 0.0)]
+        )
+
+        assert state.on_ground_since == datetime(2026, 12, 3, 9, 10, tzinfo=UTC)
+
+    async def test_no_time_while_taxiing(self) -> None:
+        state, _ = await self._fuse([self._point("09:10:00", 0.0), self._point("09:20:00", 14.0)])
+
+        assert state.on_ground_since is None
+
+    async def test_no_time_without_a_usable_track(self) -> None:
+        for points in ([], RuntimeError("upstream"), [{"date": "2026-12-03T09:00:00Z"}]):
+            state, _ = await self._fuse(points)
+
+            assert state.on_ground_since is None
+
+    async def test_airborne_aircraft_have_no_track_lookup(self) -> None:
+        state, calls = await self._fuse([self._point("09:10:00", 0.0)], on_ground=False)
+
+        assert state.on_ground_since is None
+        assert calls == []

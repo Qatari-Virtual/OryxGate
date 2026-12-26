@@ -26,6 +26,8 @@ from app.services.corridor_scorer import is_null_island, score_corridor
 
 RouteFetcher = Callable[[str, str], Awaitable[Sequence[Mapping[str, Any]]]]
 BREADCRUMB_CONCURRENCY_LIMIT: int = 2
+# At or below this ground speed an aircraft is standing still.
+_STANDSTILL_KNOTS: float = 1.0
 
 # Pass 2 heuristic scoring weights (docs/fleet-fusion-engine.md Section 3)
 SCORE_BASE_PILOT_MATCH: float = 20.0
@@ -651,6 +653,7 @@ class LiveFleetService:
         known_org_member_ids: set[str] | frozenset[str] | None = None,
         airport_coords: Mapping[str, tuple[float, float]] | None = None,
         get_flight_route: RouteFetcher | None = None,
+        get_parked_route: RouteFetcher | None = None,
         v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> LiveFleetSnapshot:
@@ -723,7 +726,46 @@ class LiveFleetService:
                     )
                 )
 
+        if get_parked_route is not None:
+            consolidated = await _add_rest_times(consolidated, get_parked_route)
+
         return LiveFleetSnapshot.from_aircraft(consolidated, generated_at=now_utc)
+
+
+def _rest_time(points: Sequence[Mapping[str, Any]]) -> datetime | None:
+    """Return when the standstill at the end of a track began, or None if it has none."""
+    since: Any = None
+    for point in reversed(points):
+        speed = _extract_float(point, "groundSpeed", "ground_speed", "speed")
+        if speed is None or speed > _STANDSTILL_KNOTS:
+            break
+        since = point.get("date")
+    if since is None:
+        return None
+    try:
+        return normalize_utc_datetime(since)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _add_rest_times(
+    states: list[LiveAircraftState], get_route: RouteFetcher
+) -> list[LiveAircraftState]:
+    """Fill ``on_ground_since`` for parked aircraft that are still in the live flights feed."""
+    semaphore = asyncio.Semaphore(BREADCRUMB_CONCURRENCY_LIMIT)
+
+    async def _add(state: LiveAircraftState) -> LiveAircraftState:
+        session_id, flight_id = state.multiplayer.session_id, state.multiplayer.flight_id
+        if state.state != AircraftState.ON_GROUND or not session_id or not flight_id:
+            return state
+        try:
+            async with semaphore:
+                points = await get_route(session_id, flight_id)
+        except Exception:
+            return state
+        return state.model_copy(update={"on_ground_since": _rest_time(points)})
+
+    return list(await asyncio.gather(*(_add(state) for state in states)))
 
 
 def _latest_valid_breadcrumb(
