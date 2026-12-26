@@ -719,6 +719,7 @@ class LiveFleetService:
                         aircraft=aircraft,
                         v3_pos=positions_map.get(aircraft_id) or aircraft,
                         schedules=schedules_map.get(aircraft_id, ()),
+                        on_ground_since=_position_update_time(positions_map.get(aircraft_id)),
                     )
                 )
 
@@ -990,11 +991,25 @@ def _build_active_state(
     )
 
 
+def _position_update_time(v3_pos: Mapping[str, Any] | None) -> datetime | None:
+    """Return when the persisted position last changed, or None if it is unknown."""
+    if v3_pos is None:
+        return None
+    raw_ts = v3_pos.get("updatedAt") or v3_pos.get("updated_at")
+    if raw_ts is None:
+        return None
+    try:
+        return normalize_utc_datetime(raw_ts)
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_parked_state(
     *,
     aircraft: Mapping[str, Any],
     v3_pos: Mapping[str, Any],
     schedules: Sequence[Mapping[str, Any]],
+    on_ground_since: datetime | None = None,
 ) -> LiveAircraftState:
     aircraft_id = _extract_id(aircraft, "id", "aircraft_id")
     registration = _extract_id(aircraft, "registration") or aircraft_id
@@ -1011,6 +1026,7 @@ def _build_parked_state(
         is_on_ground=True,
         is_stopped=False,
         is_actively_flying=False,
+        on_ground_since=on_ground_since,
         telemetry=_extract_telemetry(v3_pos, zero_motion=True),
         multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
         pilot=pilot_meta,

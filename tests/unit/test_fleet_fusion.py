@@ -1736,3 +1736,44 @@ class TestSprint4SuiteAndBenchmark:
         assert apa.active_schedule is not None
         assert apa.active_schedule.id == "sched-takeoff"
         assert apa.active_schedule.status == "Takeoff"
+
+
+class TestOnGroundSince:
+    """A parked aircraft reports since when it has been on the ground."""
+
+    async def _fuse(self, aircraft: dict[str, Any], positions: dict[str, Any]) -> Any:
+        snapshot = await LiveFleetService().fuse_fleet(
+            aircraft_list=[aircraft],
+            candidate_flights=[],
+            v3_positions_by_aircraft=positions,
+        )
+        return snapshot.aircraft[0]
+
+    async def test_parked_aircraft_uses_v3_position_update_time(self) -> None:
+        state = await self._fuse(
+            {"id": "ac-1", "registration": "A7-APA", "state": "ON_GROUND"},
+            {"ac-1": {"state": 1, "isOnGround": True, "updatedAt": "2026-12-03T10:00:00Z"}},
+        )
+
+        assert state.on_ground_since == datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+
+    async def test_roster_update_time_is_not_used_without_a_position(self) -> None:
+        state = await self._fuse(
+            {
+                "id": "ac-1",
+                "registration": "A7-APA",
+                "state": "ON_GROUND",
+                "updatedAt": "2026-12-03T10:00:00Z",
+            },
+            {},
+        )
+
+        assert state.on_ground_since is None
+
+    async def test_unreadable_time_is_left_out(self) -> None:
+        state = await self._fuse(
+            {"id": "ac-1", "registration": "A7-APA", "state": "ON_GROUND"},
+            {"ac-1": {"state": 1, "isOnGround": True, "updatedAt": "not-a-date"}},
+        )
+
+        assert state.on_ground_since is None
