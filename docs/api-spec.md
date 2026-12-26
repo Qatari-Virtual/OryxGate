@@ -393,6 +393,12 @@ Hands a flight that is stopped in the air to another pilot: removes the current 
 - If assigning the new pilot fails, the removed crew is put back.
 - How long a flight must have been stopped is the caller's policy (OryxOps requires 6 hours).
 
+#### `POST /api/v1/fleet/refresh`
+Drops the cached live data (fleet snapshot, schedules, live flights, positions, flight tracks), so the next read asks Infinite Flight again. The roster, sessions and tracks of parked aircraft stay cached.
+- **Auth Required:** Yes (`write` scope)
+- **Response (200 OK):** `data` is `{ refreshed, retry_after_seconds }`.
+- Shared by all callers and limited to once every 30 seconds; inside that window `refreshed` is `false` and nothing is dropped.
+
 #### `GET /api/v1/fleet/schedules`
 Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, and `crew`.
 - **Auth Required:** Yes (`read` scope)
