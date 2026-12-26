@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
-from app.api.v1.fleet import get_fleet_clock, get_fleet_fetcher
+from app.api.v1.fleet import get_app_cache, get_fleet_clock, get_fleet_fetcher
 from app.models.fleet import (
     AircraftState,
     AircraftTelemetry,
@@ -1660,3 +1660,62 @@ async def test_takeover_of_a_stopped_flight(
     else:
         assert response.status_code == expected
         assert calls == ([("remove", "old"), ("assign", "new")] if expected == 200 else [])
+
+
+def get_app_cache_of(app: FastAPI) -> Any:
+    """The cache the app's requests use."""
+    request = type("R", (), {"app": app})()
+    return get_app_cache(request, time.monotonic)
+
+
+class TestFleetRefresh:
+    """POST /api/v1/fleet/refresh drops the cached live data for a `write` caller."""
+
+    HEADERS = {"Authorization": "Bearer gw_test_token_alpha"}
+    LIVE_KEYS = (
+        "fleet:live:snapshot",
+        "upstream:v3:schedules",
+        "upstream:v3:position:ac-1",
+        "upstream:v2:flights:sess",
+        "upstream:v2:route:sess:flight",
+    )
+    KEPT_KEYS = ("upstream:v3:roster", "upstream:v2:sessions", "upstream:v2:parked-route:sess:f")
+
+    async def test_requires_authentication(self, async_client: AsyncClient) -> None:
+        response = await async_client.post("/api/v1/fleet/refresh")
+
+        assert response.status_code == 401
+
+    async def test_drops_live_data_and_keeps_the_rest(
+        self, test_app: FastAPI, async_client: AsyncClient
+    ) -> None:
+        cache = get_app_cache_of(test_app)
+        for key in (*self.LIVE_KEYS, *self.KEPT_KEYS):
+            cache.set(key, [], ttl=600)
+
+        response = await async_client.post("/api/v1/fleet/refresh", headers=self.HEADERS)
+
+        assert response.status_code == 200
+        assert response.json()["data"] == {"refreshed": True, "retry_after_seconds": 30}
+        assert [key for key in self.LIVE_KEYS if cache.peek_entry(key)] == []
+        assert [key for key in self.KEPT_KEYS if not cache.peek_entry(key)] == []
+
+    async def test_is_shared_and_limited_to_once_every_30_seconds(
+        self, test_app: FastAPI, async_client: AsyncClient
+    ) -> None:
+        now = [1000.0]
+        test_app.dependency_overrides[get_fleet_clock] = lambda: lambda: now[0]
+        cache = get_app_cache_of(test_app)
+        await async_client.post("/api/v1/fleet/refresh", headers=self.HEADERS)
+        cache.set("upstream:v3:schedules", [], ttl=600)
+
+        now[0] += 12
+        early = await async_client.post("/api/v1/fleet/refresh", headers=self.HEADERS)
+
+        assert early.json()["data"] == {"refreshed": False, "retry_after_seconds": 18}
+        assert cache.peek_entry("upstream:v3:schedules")
+
+        now[0] += 18
+        later = await async_client.post("/api/v1/fleet/refresh", headers=self.HEADERS)
+
+        assert later.json()["data"]["refreshed"] is True
