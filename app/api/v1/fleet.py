@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -43,6 +44,16 @@ from app.upstream.if_v3_client import IFLiveClient
 LIVE_SNAPSHOT_CACHE_KEY = "fleet:live:snapshot"
 logger = logging.getLogger("oryxgate.api.fleet")
 FORCE_REFRESH_DEBOUNCE_SECONDS = 15.0
+# How often callers may ask for fresh data. Each time costs a round of upstream calls.
+REFRESH_DEBOUNCE_SECONDS = 30
+# What changes from minute to minute. The roster, sessions and parked tracks stay.
+_LIVE_KEY_PREFIXES = (
+    LIVE_SNAPSHOT_CACHE_KEY,
+    "upstream:v3:schedules",
+    "upstream:v3:position:",
+    "upstream:v2:flights:",
+    "upstream:v2:route:",
+)
 MIN_LIVE_FLIGHTS_TTL_SECONDS = 20.0
 PARKED_ROUTE_TTL_SECONDS = 600.0
 WARMER_IDLE_TIMEOUT_SECONDS = 180.0
@@ -934,6 +945,57 @@ async def _resolve_aircraft_schedule_crew(
         detail=(
             f"Schedule '{requested_schedule_id}' was not found for "
             f"aircraft '{aircraft.registration}'."
+        ),
+    )
+
+
+class RefreshData(BaseModel):
+    """Payload data for POST /api/v1/fleet/refresh."""
+
+    refreshed: bool = Field(..., description="False when someone refreshed moments ago")
+    retry_after_seconds: int = Field(..., ge=0, description="Wait before the next refresh")
+
+
+class RefreshResponse(BaseModel):
+    """Standard response envelope for POST /api/v1/fleet/refresh."""
+
+    success: bool = True
+    data: RefreshData
+    meta: ResponseMeta
+
+
+@router.post(
+    "/refresh",
+    response_model=RefreshResponse,
+    summary="Refresh Live Fleet Data",
+    description=(
+        "Drop cached live data so the next read asks Infinite Flight again "
+        "(requires write scope; once every 30 seconds for all callers)."
+    ),
+)
+async def refresh_fleet(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    clock: Annotated[Callable[[], float], Depends(get_fleet_clock)],
+) -> RefreshResponse:
+    """Evict the live entries, unless that happened moments ago."""
+    now = clock()
+    last: float | None = getattr(request.app.state, "last_fleet_refresh_at", None)
+    refreshed = last is None or now - last >= REFRESH_DEBOUNCE_SECONDS
+    if refreshed:
+        request.app.state.last_fleet_refresh_at = last = now
+        for prefix in _LIVE_KEY_PREFIXES:
+            cache.invalidate_prefix(prefix)
+
+    return RefreshResponse(
+        data=RefreshData(
+            refreshed=refreshed,
+            retry_after_seconds=math.ceil(REFRESH_DEBOUNCE_SECONDS - (now - (last or now))),
+        ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
         ),
     )
 
