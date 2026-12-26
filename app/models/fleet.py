@@ -113,7 +113,7 @@ class LiveAircraftState(BaseModel):
     )
     on_ground_since: datetime | None = Field(
         default=None,
-        description="UTC time of the last persisted position of a parked aircraft",
+        description="UTC time a parked aircraft came to rest",
     )
     stopped_at_tod: bool = Field(
         default=False, description="Whether stopped aircraft is holding at Top of Descent"
