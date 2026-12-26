@@ -111,6 +111,10 @@ class LiveAircraftState(BaseModel):
     active_schedule: ScheduleMetadata | None = Field(
         default=None, description="Active organization schedule metadata"
     )
+    on_ground_since: datetime | None = Field(
+        default=None,
+        description="UTC time of the last persisted position of a parked aircraft",
+    )
     stopped_at_tod: bool = Field(
         default=False, description="Whether stopped aircraft is holding at Top of Descent"
     )
@@ -124,7 +128,7 @@ class LiveAircraftState(BaseModel):
         default=None, description="Human-readable stopped duration (e.g. '1.2h ago')"
     )
 
-    @field_validator("stopped_since", mode="before")
+    @field_validator("stopped_since", "on_ground_since", mode="before")
     @classmethod
     def _coerce_stopped_since_utc(cls, v: Any) -> datetime | None:
         if v is None:
