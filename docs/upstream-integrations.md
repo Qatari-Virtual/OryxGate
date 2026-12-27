@@ -183,6 +183,16 @@ OryxGate communicates directly with the shared MySQL database for pilot verifica
   - **Write-Path Safety:** For disconnect errors during `execute()`, `_reconnect(failed_generation)` is triggered to ensure subsequent operations acquire a healthy pool, but surfaces the underlying `OperationalError` without re-executing the statement to prevent duplicate mutation.
   - **Non-Operational Failures:** Syntax, constraint, or table errors (`ProgrammingError`, `IntegrityError`) are never retried and bubble up immediately.
 
+### Fleet Livery Sync (`app/services/livery_sync.py`)
+Apps name an airframe's type by matching its livery ID to `aircraft.ifliveryid`. The weekly sync adds the rows that are missing for liveries the organization fleet flies.
+
+- **Sources:** organization aircraft (`aircraftId` is the livery ID; `status` 1 = deleted, skipped) and `GET /aircraft/liveries` (`id`, `aircraftID`, `aircraftName`, `liveryName`), read with the server token.
+- **Insert only:** existing rows are never updated or deleted. IDs compare case-insensitively, and each insert repeats the check, so a second run adds nothing.
+- **Template row:** `icao`, `rankreq`, `awardreq` and `codeshare` are copied from an existing row of the same aircraft model (`ifaircraftid`, else the same `name` ignoring a `ceo` suffix), preferring a Qatar livery, then the lowest `id`. Rows whose `icao` is `XXXX` or empty do not count.
+- **New rows are inactive:** `status = 0`, `notes = ''`. Staff enable them in Crew Center.
+- **Skipped and reported:** a livery Infinite Flight does not list, or a model with no template row.
+- **Failures:** an upstream or database error stops the run. Rows already inserted stay; the next run adds the rest.
+
 ### Key Table Schemas
 
 #### Table: `pilots`

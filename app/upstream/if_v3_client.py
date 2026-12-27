@@ -438,6 +438,11 @@ class IFLiveClient:
 
         return all_items
 
+    async def list_liveries(self) -> list[dict[str, Any]]:
+        """Fetch every aircraft livery from PublicApi v3."""
+        payload = await self._request("GET", "/aircraft/liveries", use_server_token=True)
+        return self._extract_list_payload(payload)
+
     async def get_sessions(self) -> list[dict[str, Any]]:
         """Fetch active Infinite Flight multiplayer sessions from PublicApi v3."""
         payload = await self._request("GET", "/sessions", use_server_token=True)
