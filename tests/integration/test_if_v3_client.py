@@ -782,3 +782,16 @@ async def test_list_liveries_uses_the_shared_liveries_path() -> None:
 
     assert route.called
     assert liveries == [{"id": "liv-1", "liveryName": "Qatar"}]
+
+
+@respx.mock
+async def test_reorder_aircraft_schedule_sends_the_move() -> None:
+    route = respx.put(f"{V3_BASE}/live/aircraft/ac-1/schedules/reorder").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": True})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        assert await client.reorder_aircraft_schedule("ac-1", "s2", after_id=None) is True
+
+    assert orjson.loads(route.calls.last.request.content) == {"scheduleId": "s2", "afterId": None}

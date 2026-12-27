@@ -11,7 +11,7 @@ from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import status as http_status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache, CacheLookupResult
@@ -37,6 +37,7 @@ from app.services.fleet_fusion import (
     is_inactive_schedule_status,
     normalize_schedule_status,
 )
+from app.services.schedule_reorder import ReorderError, reorder_schedules
 from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
 from app.upstream.if_v3_client import IFLiveClient
@@ -748,6 +749,39 @@ class ReleaseAircraftResponse(BaseModel):
     meta: ResponseMeta
 
 
+class ReorderSchedulesRequest(BaseModel):
+    """Request body for POST /api/v1/fleet/aircraft/{registration_or_id}/schedules/reorder."""
+
+    schedule_ids: list[str] = Field(
+        ..., min_length=1, description="Schedule UUIDs, in the order they should be flown"
+    )
+
+    @field_validator("schedule_ids")
+    @classmethod
+    def no_repeats(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("schedule_ids must not repeat")
+        return value
+
+
+class ReorderSchedulesData(BaseModel):
+    """Response data for a schedule reorder."""
+
+    aircraft_id: str
+    registration: str
+    schedule_ids: list[str]
+    after_id: str | None = Field(..., description="Schedule they now sit below, if any")
+    moved: bool = Field(..., description="False when they were already in place")
+
+
+class ReorderSchedulesResponse(BaseModel):
+    """Standard response envelope for a schedule reorder."""
+
+    success: bool = True
+    data: ReorderSchedulesData
+    meta: ResponseMeta
+
+
 class FleetClaimProvider(Protocol):
     """Provider interface for resolving aircraft and updating IF v3 schedule crew."""
 
@@ -769,6 +803,12 @@ class FleetClaimProvider(Protocol):
     async def assign_crew(self, schedule_id: str, pilot_if_user_id: str) -> None: ...
 
     async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None: ...
+
+    async def list_schedules(self) -> list[dict[str, Any]]: ...
+
+    async def move_schedule(
+        self, aircraft_id: str, schedule_id: str, after_id: str | None
+    ) -> bool: ...
 
 
 class _DefaultFleetClaimProvider:
@@ -894,6 +934,22 @@ class _DefaultFleetClaimProvider:
             await if_client.remove_schedule_crew(schedule_id, pilot_if_user_id)
 
         await self._run_with_client(_op)
+
+    async def list_schedules(self) -> list[dict[str, Any]]:
+        schedules: list[dict[str, Any]] = await self._run_with_client(
+            lambda client: client.list_organization_schedules()
+        )
+        return schedules
+
+    async def move_schedule(
+        self, aircraft_id: str, schedule_id: str, after_id: str | None
+    ) -> bool:
+        moved: bool = await self._run_with_client(
+            lambda client: client.reorder_aircraft_schedule(
+                aircraft_id, schedule_id, after_id=after_id
+            )
+        )
+        return moved
 
 
 def get_fleet_claim_provider(
@@ -1139,6 +1195,63 @@ async def takeover_aircraft(
             schedule_id=schedule.id,
             assigned_pilot_if_user_id=body.pilot_if_user_id,
             status="TAKEN_OVER",
+        ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
+    )
+
+
+def _get_reorder_lock(request: Request, aircraft_id: str) -> asyncio.Lock:
+    """One lock per aircraft; the gateway runs a single worker."""
+    locks: dict[str, asyncio.Lock] | None = getattr(request.app.state, "reorder_locks", None)
+    if locks is None:
+        locks = request.app.state.reorder_locks = {}
+    return locks.setdefault(aircraft_id, asyncio.Lock())
+
+
+@router.post(
+    "/aircraft/{registration_or_id}/schedules/reorder",
+    response_model=ReorderSchedulesResponse,
+    summary="Reorder Aircraft Schedules",
+    description=(
+        "Move open schedules directly below the assigned block, without changing crew "
+        "(requires write scope)."
+    ),
+)
+async def reorder_aircraft_schedules(
+    registration_or_id: str,
+    body: ReorderSchedulesRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+) -> ReorderSchedulesResponse:
+    """Put the requested schedules next in line so they can be claimed."""
+    aircraft = await provider.resolve_aircraft(registration_or_id)
+    if aircraft is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
+        )
+
+    async with _get_reorder_lock(request, aircraft.aircraft_id):
+        try:
+            result = await reorder_schedules(provider, aircraft.aircraft_id, body.schedule_ids)
+        except ReorderError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        finally:
+            cache.invalidate("upstream:v3:schedules")
+            cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+    return ReorderSchedulesResponse(
+        data=ReorderSchedulesData(
+            aircraft_id=aircraft.aircraft_id,
+            registration=aircraft.registration,
+            schedule_ids=body.schedule_ids,
+            after_id=result.after_id,
+            moved=result.moved,
         ),
         meta=ResponseMeta(
             timestamp=current_iso_timestamp(),

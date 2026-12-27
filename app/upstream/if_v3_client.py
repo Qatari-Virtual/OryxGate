@@ -518,6 +518,21 @@ class IFLiveClient:
         )
         return self._extract_dict_payload(payload)
 
+    async def reorder_aircraft_schedule(
+        self,
+        aircraft_id: str,
+        schedule_id: str,
+        *,
+        after_id: str | None,
+    ) -> bool:
+        """Move one schedule to directly after `after_id` (None moves it to the top)."""
+        payload = await self._request(
+            "PUT",
+            f"/live/aircraft/{aircraft_id}/schedules/reorder",
+            json_body={"scheduleId": schedule_id, "afterId": after_id},
+        )
+        return isinstance(payload, dict) and payload.get("result") is True
+
     async def assign_schedule_crew(
         self,
         schedule_id: str,
