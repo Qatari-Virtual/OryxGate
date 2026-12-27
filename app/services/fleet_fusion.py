@@ -5,7 +5,7 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -26,6 +26,8 @@ from app.services.corridor_scorer import is_null_island, score_corridor
 
 RouteFetcher = Callable[[str, str], Awaitable[Sequence[Mapping[str, Any]]]]
 BREADCRUMB_CONCURRENCY_LIMIT: int = 2
+# A track with a point this recent is still being flown (AP+).
+STILL_FLYING_WINDOW = timedelta(minutes=5)
 # At or below this ground speed an aircraft is standing still.
 _STANDSTILL_KNOTS: float = 1.0
 
@@ -536,11 +538,14 @@ class LiveFleetService:
         unclaimed_aircraft: Sequence[Mapping[str, Any]],
         *,
         get_flight_route: RouteFetcher | None = None,
+        route_session_id: str | None = None,
         v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
         schedules_by_aircraft: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         now: datetime | None = None,
     ) -> list[LiveAircraftState]:
         """Detect aircraft airborne in v3 but absent from live multiplayer.
+
+        Those whose track is still growing are on AP+ and are returned IN_FLIGHT.
 
         Throttles concurrent route breadcrumb queries with ``asyncio.Semaphore(2)``
         and falls back to v3 position metadata if no valid breadcrumbs are available.
@@ -572,13 +577,16 @@ class LiveFleetService:
 
             flight_id = _extract_optional_str(
                 aircraft, "flightId", "lastFlightId", "flight_id", "last_flight_id"
-            )
-            session_id = _extract_optional_str(
-                aircraft, "sessionId", "lastSessionId", "session_id", "last_session_id"
+            ) or aircraft_id  # A persistent aircraft flies under its own ID.
+            session_id = (
+                _extract_optional_str(
+                    aircraft, "sessionId", "lastSessionId", "session_id", "last_session_id"
+                )
+                or route_session_id
             )
 
             breadcrumb: Mapping[str, Any] | None = None
-            if get_flight_route is not None and flight_id and session_id:
+            if get_flight_route is not None and session_id:
                 try:
                     async with semaphore:
                         route_points = await get_flight_route(session_id, flight_id)
@@ -586,14 +594,37 @@ class LiveFleetService:
                 except Exception:
                     breadcrumb = None
 
+            pilot_meta = _build_pilot_metadata(v3_pos, ac_schedules) or _build_pilot_metadata(
+                aircraft, ac_schedules
+            )
+            schedule_meta = _build_schedule_metadata(
+                ac_schedules,
+                pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
+            )
+
             if breadcrumb is not None:
-                telemetry = _extract_telemetry(breadcrumb, zero_motion=True)
-                stopped_at_tod = True
                 raw_ts = (
                     breadcrumb.get("date")
                     or breadcrumb.get("timestamp")
                     or breadcrumb.get("createdAt")
                 )
+                last_seen = _parse_timestamp(raw_ts)
+                if last_seen is not None and now_utc - last_seen < STILL_FLYING_WINDOW:
+                    return LiveAircraftState(
+                        aircraft_id=aircraft_id,
+                        registration=registration,
+                        livery_content_id=livery_id,
+                        state=AircraftState.IN_FLIGHT,
+                        is_on_ground=False,
+                        is_stopped=False,
+                        is_actively_flying=True,
+                        telemetry=_extract_telemetry(breadcrumb),
+                        multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
+                        pilot=pilot_meta,
+                        active_schedule=schedule_meta,
+                    )
+                telemetry = _extract_telemetry(breadcrumb, zero_motion=True)
+                stopped_at_tod = True
             else:
                 telemetry = _extract_telemetry(v3_pos, zero_motion=True)
                 stopped_at_tod = False
@@ -604,21 +635,11 @@ class LiveFleetService:
                     or aircraft.get("updated_at")
                 )
 
-            stopped_since: datetime | None = None
-            if raw_ts is not None:
-                try:
-                    stopped_since = normalize_utc_datetime(raw_ts)
-                except (TypeError, ValueError):
-                    stopped_since = None
-            if stopped_since is None:
-                stopped_since = now_utc
+            stopped_since = _parse_timestamp(raw_ts) or now_utc
 
             duration_seconds = max(0.0, (now_utc - stopped_since).total_seconds())
             display_time = _format_stopped_duration(duration_seconds)
 
-            pilot_meta = _build_pilot_metadata(v3_pos, ac_schedules) or _build_pilot_metadata(
-                aircraft, ac_schedules
-            )
             return LiveAircraftState(
                 aircraft_id=aircraft_id,
                 registration=registration,
@@ -630,10 +651,7 @@ class LiveFleetService:
                 telemetry=telemetry,
                 multiplayer=MultiplayerMetadata(is_in_multiplayer=False),
                 pilot=pilot_meta,
-                active_schedule=_build_schedule_metadata(
-                    ac_schedules,
-                    pilot_user_id=pilot_meta.user_id if pilot_meta is not None else None,
-                ),
+                active_schedule=schedule_meta,
                 stopped_at_tod=stopped_at_tod,
                 stopped_since=stopped_since,
                 stopped_duration_seconds=duration_seconds,
@@ -654,6 +672,7 @@ class LiveFleetService:
         airport_coords: Mapping[str, tuple[float, float]] | None = None,
         get_flight_route: RouteFetcher | None = None,
         get_parked_route: RouteFetcher | None = None,
+        route_session_id: str | None = None,
         v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> LiveFleetSnapshot:
@@ -693,6 +712,7 @@ class LiveFleetService:
         stopped_states = await self.detect_stopped_aircraft(
             unclaimed_aircraft,
             get_flight_route=get_flight_route,
+            route_session_id=route_session_id,
             v3_positions_by_aircraft=positions_map,
             schedules_by_aircraft=schedules_map,
             now=now_utc,
@@ -766,6 +786,15 @@ async def _add_rest_times(
         return state.model_copy(update={"on_ground_since": _rest_time(points)})
 
     return list(await asyncio.gather(*(_add(state) for state in states)))
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return normalize_utc_datetime(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _latest_valid_breadcrumb(
