@@ -33,6 +33,17 @@ pm2 start ecosystem.config.js
 pm2 save
 ```
 
+### Weekly Livery Sync
+`ecosystem.config.js` defines `oryxgate-livery-sync`, which PM2 runs every Monday at 03:00 server time and then leaves stopped. PM2 also runs it once whenever it is started, so each deploy syncs too.
+
+```bash
+.venv/bin/python -m scripts.sync_liveries --dry-run   # list what would be added
+.venv/bin/python -m scripts.sync_liveries             # add it
+pm2 logs oryxgate-livery-sync
+```
+
+The database user needs `INSERT` on the `aircraft` table.
+
 ### Autostart After VPS Reboot (systemd)
 `pm2 save` only writes the process list to `~/.pm2/dump.pm2`. Something must run `pm2 resurrect` at boot, otherwise the PM2 daemon stays down and `pm2 list` is empty after a reboot. This is a one-time setup per VPS:
 

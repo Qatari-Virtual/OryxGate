@@ -12,6 +12,16 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       restart_delay: 3000
+    },
+    {
+      name: "oryxgate-livery-sync",
+      script: path.join(__dirname, ".venv/bin/python"),
+      args: "-m scripts.sync_liveries",
+      cwd: __dirname,
+      interpreter: "none",
+      env_file: path.join(__dirname, ".env"),
+      autorestart: false,
+      cron_restart: "0 3 * * 1" // Mondays 03:00; also runs once on each `pm2 start`
     }
   ]
 };

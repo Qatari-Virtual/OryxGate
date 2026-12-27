@@ -766,3 +766,19 @@ async def test_server_token_unauthorized_client_falls_back_to_admin_pool(
     assert seen_auth == ["Bearer tok_admin_1", "Bearer tok_admin_2"]
     assert token_calls == 1
 
+
+
+@respx.mock
+async def test_list_liveries_uses_the_shared_liveries_path() -> None:
+    route = respx.get(f"{V3_BASE}/aircraft/liveries").mock(
+        return_value=httpx.Response(
+            200, json={"errorCode": 0, "result": [{"id": "liv-1", "liveryName": "Qatar"}]}
+        )
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        liveries = await client.list_liveries()
+
+    assert route.called
+    assert liveries == [{"id": "liv-1", "liveryName": "Qatar"}]
