@@ -355,6 +355,35 @@ Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:sched
 ```
 - **Error Responses:** `404 AIRCRAFT_NOT_FOUND`, `409 AIRCRAFT_ALREADY_CLAIMED`.
 
+#### `POST /api/v1/fleet/aircraft/{registration_or_id}/schedules/reorder`
+Moves open schedules directly below the assigned block, so they can be claimed next. No crew changes; claim afterwards.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:**
+```json
+{ "schedule_ids": ["7df12345-0000-0000-0000-000000000001"] }
+```
+- **Behaviour:**
+  1. Reads the aircraft's schedules from Infinite Flight (not the cache), ordered by `sequence`, de-duplicated, without cancelled, arrived or completed ones.
+  2. The assigned block is the run of schedules with crew counted from the top. `after_id` is its last ID, or `null`.
+  3. If the requested IDs already follow it in order, nothing moves (`moved: false`).
+  4. Otherwise moves them one at a time with `PUT /live/aircraft/{aircraftId}/schedules/reorder`, each after the previous one.
+  5. Reads the schedules again to verify, and drops the cached schedules and live snapshot.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "schedule_ids": ["7df12345-0000-0000-0000-000000000001"],
+    "after_id": null,
+    "moved": true
+  }
+}
+```
+- **Error Responses:** `404` unknown aircraft, or a schedule that is not on it; `409` a requested schedule has crew; `422` empty or repeated IDs; `502` Infinite Flight rejected a move or the order did not verify (the message says how many may have moved).
+- Reorders of one aircraft run one at a time.
+
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/release`
 Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 - **Auth Required:** Yes (`write` scope)

@@ -1719,3 +1719,46 @@ class TestFleetRefresh:
         later = await async_client.post("/api/v1/fleet/refresh", headers=self.HEADERS)
 
         assert later.json()["data"]["refreshed"] is True
+
+
+async def test_reorder_needs_write_scope_and_maps_errors(test_app: Any) -> None:
+    """The reorder endpoint resolves the aircraft and reports refusals."""
+    from httpx import ASGITransport
+
+    from app.api.v1.fleet import get_fleet_claim_provider
+
+    class Provider:
+        async def resolve_aircraft(self, registration_or_id: str) -> Any:
+            if registration_or_id != "A7-APA":
+                return None
+            return _sample_snapshot().aircraft[0]
+
+        async def list_schedules(self) -> list[dict[str, Any]]:
+            aircraft_id = _sample_snapshot().aircraft[0].aircraft_id
+            return [
+                {"id": "s1", "aircraftId": aircraft_id, "sequence": 0, "crew": [{"userId": "u"}]},
+                {"id": "s2", "aircraftId": aircraft_id, "sequence": 1, "crew": []},
+            ]
+
+        async def move_schedule(self, *_: Any) -> bool:
+            raise AssertionError("already in place")
+
+    test_app.dependency_overrides[get_fleet_claim_provider] = lambda: Provider()
+    url = "/api/v1/fleet/aircraft/{}/schedules/reorder"
+    headers = {"Authorization": "Bearer gw_test_token_alpha"}
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+
+        async def post(registration: str, ids: list[str], auth: bool = True) -> Any:
+            return await client.post(
+                url.format(registration),
+                json={"schedule_ids": ids},
+                headers=headers if auth else {},
+            )
+
+        assert (await post("A7-APA", ["s2"], auth=False)).status_code == 401
+        ok = await post("A7-APA", ["s2"])
+        assert ok.status_code == 200
+        assert (ok.json()["data"]["after_id"], ok.json()["data"]["moved"]) == ("s1", False)
+        assert (await post("A7-ZZZ", ["s2"])).status_code == 404
+        assert (await post("A7-APA", ["s1"])).status_code == 409
+        assert (await post("A7-APA", ["s2", "s2"])).status_code == 422
