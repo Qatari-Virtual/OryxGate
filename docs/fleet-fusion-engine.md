@@ -129,14 +129,23 @@ flowchart TD
     InMultiplayer{"Found active in v2 multiplayer?"}
     AirborneCheck -- Yes --> InMultiplayer
     InMultiplayer -- Yes --> ActiveLive["Status: IN_FLIGHT (Active Live)"]
-    InMultiplayer -- No --> StoppedCheck["Status: STOPPED (Needs Pilot)<br/>Resolve Flight ID"]
+    InMultiplayer -- No --> StoppedCheck["Resolve Flight ID and Session ID"]
     
     StoppedCheck --> Semaphore["Throttle via asyncio.Semaphore(2)"]
     Semaphore --> GetBreadcrumbs["Query v2 /flight/{id}/route"]
     GetBreadcrumbs --> HasBreadcrumbs{"Valid Breadcrumbs returned?"}
-    HasBreadcrumbs -- Yes --> UseTOD["Set Lat/Lon/Alt/Speed from final breadcrumb point<br/>stopped_at_tod = True<br/>stopped_since = breadcrumb.date"]
+    HasBreadcrumbs -- "Yes, last point under 5 min old" --> OnApPlus["Status: IN_FLIGHT (on AP+, not in multiplayer)"]
+    HasBreadcrumbs -- "Yes, older" --> UseTOD["Set Lat/Lon/Alt/Speed from final breadcrumb point<br/>stopped_at_tod = True<br/>stopped_since = breadcrumb.date"]
     HasBreadcrumbs -- No --> UseV3["Set Lat/Lon from v3 position<br/>speed = 0.0, vs = 0.0<br/>stopped_since = v3.updated_at"]
 ```
+
+### Finding the track
+v3 organization aircraft records usually carry no flight or session ID. A persistent aircraft flies under `FlightEntry.flightId == Aircraft.id`, so the aircraft ID is used as the flight ID when the record has none. The route endpoint returns the track of a flight that has left multiplayer for any open session ID; the Expert session is used when the record names none.
+
+### Still flying on AP+
+Infinite Flight keeps adding points to the track while AP+ flies an aircraft whose pilot has left. A final point less than **5 minutes** old therefore means the aircraft is still flying: it is reported `IN_FLIGHT` (`is_actively_flying = true`, `is_in_multiplayer = false`) with that point's position, speed and heading. Once the points stop, the last one is when and where the aircraft stopped.
+
+The v3 `updatedAt` is **not** when the aircraft stopped (for AP+ it is about when the pilot left). It is only used when no track can be read, with `stopped_at_tod = false`.
 
 ### Breadcrumb Batch Throttling (`asyncio.Semaphore(2)`)
 If multiple aircraft pause or reach TOD simultaneously (e.g. after a group flight), querying all their breadcrumb routes concurrently risks exceeding Infinite Flight's strict public rate limits.
@@ -144,7 +153,7 @@ If multiple aircraft pause or reach TOD simultaneously (e.g. after a group fligh
 - **Cache TTL:** Breadcrumb route points are cached for **60 seconds**, ensuring repeated monitoring cycles do not refetch unchanged trails.
 
 ### Why Breadcrumbs Matter for TOD Holding
-When a pilot leaves Infinite Flight or AP+ holds at Top of Descent, the multiplayer connection drops. The last point recorded in the v2 route breadcrumb represents the **exact coordinates where AP+ engaged the hold**.
+When a pilot leaves Infinite Flight or AP+ holds at Top of Descent, the multiplayer connection drops. The last point recorded in the route breadcrumb is **where and when the aircraft stopped**.
 - OryxGate pulls the final non-zero breadcrumb point.
 - Stores `stopped_at_tod = True`.
 - Calculates `stopped_duration = utcnow() - stopped_since`.

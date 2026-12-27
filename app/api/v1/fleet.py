@@ -491,6 +491,12 @@ def get_fleet_fetcher(
                     )
                     return list(route_res.value)
 
+                # Any open session serves the track of a flight that has left.
+                route_session = next(
+                    (s for s in sessions_list if "expert" in str(s.get("name") or "").lower()),
+                    sessions_list[0] if sessions_list else {},
+                )
+
                 return await service.fuse_fleet(
                     aircraft_list=aircraft_list,
                     candidate_flights=candidate_flights,
@@ -499,6 +505,10 @@ def get_fleet_fetcher(
                     v3_positions_by_aircraft=v3_positions_by_aircraft,
                     get_flight_route=_cached_route,
                     get_parked_route=_parked_route,
+                    route_session_id=str(
+                        route_session.get("id") or route_session.get("sessionId") or ""
+                    )
+                    or None,
                 )
         finally:
             await db.close()
