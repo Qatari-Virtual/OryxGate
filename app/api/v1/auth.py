@@ -19,6 +19,7 @@ from app.core.exceptions import current_iso_timestamp, get_request_id
 from app.core.security import CallerContext, require_if_login
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
+from app.services import request_history
 from app.services.token_manager import TokenManager
 from app.upstream.database import DatabaseManager
 
@@ -119,6 +120,14 @@ def get_token_model(
     model = IFLiveTokensModel(db_manager)
     request.app.state.token_model = model
     return model
+
+
+def get_history_db(
+    request: Request,
+    model: Annotated[IFLiveTokensModel, Depends(get_token_model)],
+) -> Any:
+    """The database the request counts are stored in."""
+    return getattr(request.app.state, "db_manager", None) or model.db
 
 
 def get_token_manager(
@@ -522,6 +531,68 @@ async def if_oauth_status(
             requests_last_minute=sum(requests.values()),
             admins=admins,
         ),
+        meta=ResponseMeta(
+            timestamp=current_iso_timestamp(),
+            request_id=get_request_id(request),
+        ),
+    )
+
+
+class RequestPoint(BaseModel):
+    """Calls to Infinite Flight in one stretch of time."""
+
+    start: datetime
+    requests: int = Field(..., ge=0)
+    peak: int = Field(..., ge=0, description="Calls in the busiest minute")
+
+
+class IFRequestHistoryData(BaseModel):
+    """Calls over a range, grouped into equal buckets."""
+
+    range: str
+    bucket_seconds: int
+    recorded_since: datetime | None
+    points: list[RequestPoint]
+
+
+class IFRequestHistoryResponse(BaseModel):
+    """Response envelope for GET /api/v1/auth/if/history."""
+
+    success: bool = True
+    data: IFRequestHistoryData
+    meta: ResponseMeta
+
+
+@router.get(
+    "/history",
+    response_model=IFRequestHistoryResponse,
+    summary="Infinite Flight request history",
+    description="Calls OryxGate made to Infinite Flight over a range, grouped for a chart.",
+)
+async def if_request_history(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_if_login)],
+    db: Annotated[Any, Depends(get_history_db)],
+    range_name: Annotated[str, Query(alias="range")] = "30m",
+) -> IFRequestHistoryResponse:
+    """Calls per bucket for the range."""
+    if range_name not in request_history.RANGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"range must be one of: {', '.join(request_history.RANGES)}",
+        )
+    try:
+        await request_history.flush(db)
+        data = await request_history.read(db, range_name)
+    except Exception as exc:
+        logger.error("Could not read Infinite Flight request history: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Request history is not available. Is the if_api_request_minutes table there?",
+        ) from exc
+
+    return IFRequestHistoryResponse(
+        data=IFRequestHistoryData.model_validate(data),
         meta=ResponseMeta(
             timestamp=current_iso_timestamp(),
             request_id=get_request_id(request),

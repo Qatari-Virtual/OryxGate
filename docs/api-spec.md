@@ -793,6 +793,14 @@ OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. 
   - `502 Bad Gateway`: Upstream `/connect/token` exchange failed or returned an invalid payload.
   - `503 Service Unavailable`: `IF_CLIENT_ID` is not configured.
 
+#### `GET /api/v1/auth/if/history`
+Calls OryxGate made to Infinite Flight with the admin tokens, grouped for a chart.
+- **Auth Required:** Yes (`if_login` scope)
+- **Query:** `range` = `30m` (default), `1h`, `12h`, `24h`, `7d`, `30d` or `365d`. Buckets are 1 min, 1 min, 10 min, 30 min, 3 h, 12 h and 7 days.
+- **Storage:** counted per minute in memory and added to the MySQL table `if_api_request_minutes` (`minute DATETIME` primary key, UTC; `requests INT UNSIGNED`) every 20 seconds and on read. The table is created by hand. Rows older than 366 days are deleted.
+- **Response (200 OK):** `data` holds `range`, `bucket_seconds`, `recorded_since` (first minute stored, or `null`) and `points` (`start`, `requests`, `peak` = calls in the busiest minute), oldest first; the last bucket is still filling.
+- **Errors:** `400` unknown range; `503` the table cannot be read.
+
 #### `GET /api/v1/auth/if/status`
 Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
 - **Auth Required:** Yes (`if_login` scope, as for `/auth/if/login`)

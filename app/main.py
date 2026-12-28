@@ -1,6 +1,7 @@
 """FastAPI Application Factory and Lifecycle Management."""
 
 import asyncio
+import contextlib
 import logging
 import time
 import uuid
@@ -21,6 +22,8 @@ from app.api.v1 import v1_router
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
 from app.identity.main import create_identity_app
+from app.services import request_history
+from app.upstream.database import DatabaseManager, get_db_manager
 
 logger = logging.getLogger("oryxgate.http")
 
@@ -76,12 +79,28 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def history_db(app: FastAPI) -> DatabaseManager:
+    return getattr(app.state, "db_manager", None) or get_db_manager()
+
+
+async def save_request_history(app: FastAPI) -> None:
+    """Write the Infinite Flight request counts to the database now and then."""
+    while True:
+        await asyncio.sleep(request_history.FLUSH_SECONDS)
+        await request_history.flush(history_db(app))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan manager for startup and shutdown hooks."""
     if not hasattr(app.state, "start_time") or app.state.start_time is None:
         app.state.start_time = time.monotonic()
+    saver = asyncio.create_task(save_request_history(app))
     yield
+    saver.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await saver
+    await request_history.flush(history_db(app))
     warmer = getattr(app.state, "fleet_warmer", None)
     if warmer is not None:
         await warmer.stop()

@@ -13,6 +13,7 @@ import httpx
 
 from app.core.exceptions import IFLiveAuthError
 from app.models.oauth import IFLiveTokensModel, OAuthTokenRecord
+from app.services import request_history
 
 logger = logging.getLogger("oryxgate.services.token_manager")
 
@@ -92,6 +93,7 @@ class TokenManager:
         times = _request_log.setdefault(pilot_id, deque())
         _prune(times)
         times.append(time.monotonic())
+        request_history.record()
 
     def requests_last_minute(self) -> dict[int, int]:
         """Calls per admin in the last 60 seconds, for those with any."""
