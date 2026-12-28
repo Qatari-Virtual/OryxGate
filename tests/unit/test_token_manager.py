@@ -647,3 +647,17 @@ async def test_server_token_provider_raises_if_live_auth_error_on_failure() -> N
     provider = ServerTokenProvider(client_id="bad-id", client_secret="bad-secret")
     with pytest.raises(IFLiveAuthError):
         await provider.get_token()
+
+
+def test_request_log_forgets_calls_older_than_a_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services import token_manager as module
+
+    module.reset_request_log()
+    now = 1000.0
+    monkeypatch.setattr(module.time, "monotonic", lambda: now)
+    manager = TokenManager(InMemoryTokenModel())  # type: ignore[arg-type]
+    manager.record_request(1)
+    now = 1030.0
+    manager.record_request(1)
+    now = 1061.0
+    assert manager.requests_last_minute() == {1: 1}

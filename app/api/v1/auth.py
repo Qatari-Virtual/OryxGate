@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.core.exceptions import current_iso_timestamp, get_request_id
-from app.core.security import CallerContext, require_admin
+from app.core.security import CallerContext, require_if_login
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel
 from app.services.token_manager import TokenManager
@@ -78,6 +78,10 @@ class AdminPoolEntry(BaseModel):
     is_pending: bool
     expires_at: datetime
     is_expired: bool
+    scope: str | None = None
+    updated_at: datetime | None = None
+    cooldown_until: datetime | None = None
+    requests_last_minute: int = Field(0, ge=0)
 
 
 class IFPoolStatusData(BaseModel):
@@ -86,6 +90,7 @@ class IFPoolStatusData(BaseModel):
     valid_admins: int = Field(..., ge=0)
     total_admins: int = Field(..., ge=0)
     effective_rpm_limit: int = Field(..., ge=0)
+    requests_last_minute: int = Field(0, ge=0)
     admins: list[AdminPoolEntry]
 
 
@@ -126,6 +131,12 @@ def get_token_manager(
     if manager is not None:
         return manager
 
+    # The same cooldowns the request paths mark, so status can report them.
+    cooldowns: dict[int, float] | None = getattr(request.app.state, "if_token_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        request.app.state.if_token_cooldowns = cooldowns
+
     manager = TokenManager(
         token_model,
         client_id=settings.if_client_id,
@@ -135,6 +146,7 @@ def get_token_manager(
             else None
         ),
         auth_base_url=settings.if_auth_base_url,
+        cooldowns=cooldowns,
     )
     request.app.state.token_manager = manager
     return manager
@@ -332,7 +344,7 @@ async def _exchange_authorization_code(
 )
 async def if_oauth_login(
     request: Request,
-    _caller: Annotated[CallerContext, Depends(require_admin)],
+    _caller: Annotated[CallerContext, Depends(require_if_login)],
     settings: Annotated[Settings, Depends(get_settings)],
     pending_store: Annotated[PendingPKCEStore, Depends(get_pending_pkce_store)],
     pilot_id: Annotated[int, Query(..., gt=0, description="Admin pilot ID to authorize")],
@@ -477,11 +489,13 @@ async def if_oauth_callback(
 )
 async def if_oauth_status(
     request: Request,
-    _caller: Annotated[CallerContext, Depends(require_admin)],
+    _caller: Annotated[CallerContext, Depends(require_if_login)],
     token_manager: Annotated[TokenManager, Depends(get_token_manager)],
 ) -> IFPoolStatusResponse:
     """Return sanitized pool status for all Infinite Flight admin OAuth sessions."""
     raw_admins = await token_manager.get_pool_status()
+    requests = token_manager.requests_last_minute()
+    cooldowns = token_manager.cooldown_until()
     admins = [
         AdminPoolEntry(
             pilot_id=entry["pilot_id"],
@@ -491,6 +505,10 @@ async def if_oauth_status(
             is_pending=entry["is_pending"],
             expires_at=entry["expires_at"],
             is_expired=entry["is_expired"],
+            scope=entry["scope"],
+            updated_at=entry["updated_at"],
+            cooldown_until=cooldowns.get(entry["pilot_id"]),
+            requests_last_minute=requests.get(entry["pilot_id"], 0),
         )
         for entry in raw_admins
     ]
@@ -501,6 +519,7 @@ async def if_oauth_status(
             valid_admins=valid_admins,
             total_admins=len(admins),
             effective_rpm_limit=valid_admins * RPM_PER_VALID_ADMIN,
+            requests_last_minute=sum(requests.values()),
             admins=admins,
         ),
         meta=ResponseMeta(

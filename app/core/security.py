@@ -91,9 +91,17 @@ async def get_current_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    matched_login = False
+    for login_tok in settings.raw_if_login_api_tokens:
+        if secrets.compare_digest(token, login_tok):
+            matched_login = True
+
     scopes: set[str] = {"read", "write"}
     if matched_admin:
         scopes.add("admin")
+    # Narrower than admin: Infinite Flight admin logins and their status only.
+    if matched_gateway and matched_login:
+        scopes.add("if_login")
 
     return CallerContext(token=token, scopes=scopes)
 
@@ -106,6 +114,18 @@ async def require_admin(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin scope required for this operation",
+        )
+    return caller
+
+
+async def require_if_login(
+    caller: Annotated[CallerContext, Depends(get_current_token)],
+) -> CallerContext:
+    """Admins, and tokens allowed to handle Infinite Flight admin logins."""
+    if not (caller.is_admin or caller.has_scope("if_login")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin or if_login scope required for this operation",
         )
     return caller
 

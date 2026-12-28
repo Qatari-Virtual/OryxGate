@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 import respx
+from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
 
 from app.api.v1.auth import (
@@ -20,9 +21,10 @@ from app.api.v1.auth import (
     get_token_model,
 )
 from app.config import Settings
+from app.core.security import get_current_token
 from app.main import create_app
 from app.models.oauth import OAuthTokenRecord, normalize_utc_datetime
-from app.services.token_manager import TokenManager
+from app.services.token_manager import TokenManager, reset_request_log
 
 IF_TOKEN_URL = "https://api.infiniteflight.com/auth/v2/connect/token"
 
@@ -104,8 +106,9 @@ class InMemoryTokenModel:
 
 def _make_settings(*, if_client_id: str | None = "oryxgate_test_client") -> Settings:
     return Settings(
-        gateway_api_tokens="gw_token_alpha",
+        gateway_api_tokens="gw_token_alpha,gw_token_ops",
         admin_api_tokens="admin_token_master",
+        if_login_api_tokens="gw_token_ops",
         if_api_key="if_test_api_key",
         if_organization_id="e9b25123-0000-0000-0000-000000000000",
         if_client_id=if_client_id,
@@ -149,6 +152,7 @@ async def if_auth_client(
         transport=ASGITransport(app=app),
         base_url="http://testserver",
     ) as client:
+        client.manager = manager  # type: ignore[attr-defined]
         yield client
 
 
@@ -625,3 +629,86 @@ async def test_if_login_requests_live_org_scopes_and_callback_sends_client_secre
         )
         assert cb_resp.status_code == 200
         assert captured_form["client_secret"] == "conf_secret_123"
+
+
+# =============================================================================
+# GATE-9: the narrow if_login scope, signing in again, use and cooldowns
+# =============================================================================
+
+OPS = {"Authorization": "Bearer gw_token_ops"}
+
+
+def _broken_row(pilot_id: int) -> dict[str, Any]:
+    past = datetime.now(UTC) - timedelta(hours=1)
+    return {
+        "pilot_id": pilot_id,
+        "access_token": "old_access",
+        "refresh_token": "old_refresh",
+        "expires_at": past,
+        "scope": "openid",
+        "if_user_id": "uuid-7",
+        "is_valid": False,
+        "invalid_reason": "invalid_grant",
+        "created_at": past,
+        "updated_at": past,
+    }
+
+
+@respx.mock
+async def test_if_login_token_signs_a_broken_admin_in_again(
+    if_auth_client: AsyncClient,
+    token_model: InMemoryTokenModel,
+) -> None:
+    token_model.rows[7] = _broken_row(7)
+    respx.post(IF_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"access_token": "new_access", "refresh_token": "new_refresh", "expires_in": 1800},
+        )
+    )
+
+    login = await if_auth_client.get("/api/v1/auth/if/login", params={"pilot_id": 7}, headers=OPS)
+    assert login.status_code == 200
+    callback = await if_auth_client.get(
+        "/api/v1/auth/if/callback",
+        params={"code": "abc", "state": login.json()["data"]["state"]},
+    )
+    assert callback.status_code == 200
+
+    status = await if_auth_client.get("/api/v1/auth/if/status", headers=OPS)
+    (admin,) = status.json()["data"]["admins"]
+    assert admin["is_valid"] is True
+    assert admin["invalid_reason"] is None
+
+
+async def test_if_status_reports_use_cooldown_and_last_update(
+    if_auth_client: AsyncClient,
+    token_model: InMemoryTokenModel,
+) -> None:
+    reset_request_log()
+    token_model.rows[7] = _broken_row(7)
+    manager = if_auth_client.manager  # type: ignore[attr-defined]
+    manager.record_request(7)
+    manager.record_request(7)
+    manager.mark_rate_limited(7, 30.0)
+
+    resp = await if_auth_client.get("/api/v1/auth/if/status", headers=OPS)
+
+    data = resp.json()["data"]
+    assert data["requests_last_minute"] == 2
+    (admin,) = data["admins"]
+    assert admin["requests_last_minute"] == 2
+    assert admin["scope"] == "openid"
+    assert admin["updated_at"]
+    remaining = datetime.fromisoformat(admin["cooldown_until"]) - datetime.now(UTC)
+    assert timedelta(seconds=25) < remaining <= timedelta(seconds=30)
+    assert "old_access" not in resp.text and "old_refresh" not in resp.text
+
+
+async def test_if_login_token_gets_no_other_admin_rights() -> None:
+    settings = _make_settings()
+    caller = await get_current_token(
+        HTTPAuthorizationCredentials(scheme="Bearer", credentials="gw_token_ops"), settings
+    )
+    assert caller.has_scope("if_login")
+    assert not caller.is_admin
