@@ -683,6 +683,62 @@ class TestStoppedAtTODDetection:
         assert state.telemetry.ground_speed == 0.0
         assert state.telemetry.vertical_speed == 0.0
 
+    async def test_aircraft_without_flight_ids_reads_its_track_by_aircraft_id(self) -> None:
+        now = datetime(2026, 11, 4, 18, 0, 0, tzinfo=UTC)
+        aircraft = [{"id": "ac-1", "registration": "A7-APC", "state": "IN_FLIGHT", "isOnGround": False}]
+        v3_positions = {"ac-1": {"latitude": 47.6, "longitude": 6.5, "updatedAt": "2026-11-04T10:00:00Z"}}
+        asked: list[tuple[str, str]] = []
+
+        async def mock_get_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+            asked.append((session_id, flight_id))
+            return [{"latitude": 47.58, "longitude": 6.51, "altitude": 38000, "date": "2026-11-04T17:00:00Z"}]
+
+        states = await LiveFleetService().detect_stopped_aircraft(
+            unclaimed_aircraft=aircraft,
+            get_flight_route=mock_get_route,
+            route_session_id="sess-expert",
+            v3_positions_by_aircraft=v3_positions,
+            now=now,
+        )
+
+        assert asked == [("sess-expert", "ac-1")]
+        assert states[0].stopped_at_tod is True
+        assert states[0].stopped_since == datetime(2026, 11, 4, 17, 0, 0, tzinfo=UTC)
+        assert states[0].stopped_duration_seconds == 3600.0
+
+    async def test_track_still_growing_means_flying_on_ap_plus(self) -> None:
+        now = datetime(2026, 11, 4, 18, 0, 0, tzinfo=UTC)
+        aircraft = [{"id": "ac-1", "registration": "A7-APC", "state": "IN_FLIGHT", "isOnGround": False}]
+
+        async def mock_get_route(_session_id: str, _flight_id: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "latitude": 47.58,
+                    "longitude": 6.51,
+                    "altitude": 38000,
+                    "track": 320.0,
+                    "groundSpeed": 450.0,
+                    "date": "2026-11-04T17:58:00Z",
+                }
+            ]
+
+        states = await LiveFleetService().detect_stopped_aircraft(
+            unclaimed_aircraft=aircraft,
+            get_flight_route=mock_get_route,
+            route_session_id="sess-expert",
+            now=now,
+        )
+
+        state = states[0]
+        assert state.state == AircraftState.IN_FLIGHT
+        assert state.is_stopped is False
+        assert state.is_actively_flying is True
+        assert state.multiplayer.is_in_multiplayer is False
+        assert state.stopped_since is None
+        assert state.stopped_at_tod is False
+        assert state.telemetry is not None
+        assert state.telemetry.ground_speed == 450.0
+
     async def test_breadcrumb_queries_throttled_by_semaphore_2(self) -> None:
         aircraft = [
             {
