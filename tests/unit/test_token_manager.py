@@ -654,7 +654,7 @@ def test_request_log_forgets_calls_older_than_a_minute(monkeypatch: pytest.Monke
 
     module.reset_request_log()
     now = 1000.0
-    monkeypatch.setattr(module.time, "monotonic", lambda: now)
+    monkeypatch.setattr("app.services.token_manager.time.monotonic", lambda: now)
     manager = TokenManager(InMemoryTokenModel())  # type: ignore[arg-type]
     manager.record_request(1)
     now = 1030.0
