@@ -200,6 +200,8 @@ class IFLiveClient:
                 "Accept": "application/json",
             }
             req_start = time.perf_counter()
+            if lease is not None:
+                self._token_manager.record_request(lease.pilot_id)
 
             try:
                 response = await client.request(

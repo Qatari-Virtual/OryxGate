@@ -737,7 +737,8 @@ Identifies and links a pilot record using Infinite Flight Community username, `i
 
 #### `GET /api/v1/auth/if/login`
 Initiates an OAuth 2.0 PKCE (`S256`) authorization flow with Infinite Flight Connect for an organization admin. Generates a cryptographic `state` and `code_verifier`, stages the pending flow non-destructively in memory (without overwriting any existing active token in `live_if_oauth_tokens`), and returns (or optionally redirects to) the authorization URL.
-- **Auth Required:** Yes (`admin` scope)
+- **Auth Required:** Yes (`if_login` scope: an admin token, or a gateway token listed in `IF_LOGIN_API_TOKENS`)
+- **Signing in again:** a finished login replaces that `pilot_id`'s tokens, sets `is_valid=true` and clears `invalid_reason`. The caller must check the person is an admin and pass their own `pilot_id`.
 - **Query Parameters:**
   - `pilot_id` (int, required, `> 0`): Pilot ID of the organization admin being authorized.
   - `redirect_uri` (string, optional): Override callback URL. Defaults to the gateway's `/api/v1/auth/if/callback` URL.
@@ -794,7 +795,8 @@ OAuth 2.0 PKCE callback invoked by Infinite Flight Connect after admin consent. 
 
 #### `GET /api/v1/auth/if/status`
 Returns the health and validity status of all signed-in organization admin tokens in the IF v3 rotation pool without exposing raw tokens.
-- **Auth Required:** Yes (`admin` scope)
+- **Auth Required:** Yes (`if_login` scope, as for `/auth/if/login`)
+- **Use and cooldowns:** `requests_last_minute` counts calls sent to Infinite Flight with each admin's token in the last 60 seconds; `cooldown_until` is set while a rate-limited admin is skipped. Both are held in memory, so they assume one worker and start empty after a restart. `updated_at` is when the stored login last changed.
 - **Response (200 OK):**
 ```json
 {
@@ -803,6 +805,7 @@ Returns the health and validity status of all signed-in organization admin token
     "valid_admins": 3,
     "total_admins": 4,
     "effective_rpm_limit": 60,
+    "requests_last_minute": 14,
     "admins": [
       {
         "pilot_id": 10,
@@ -811,7 +814,11 @@ Returns the health and validity status of all signed-in organization admin token
         "invalid_reason": null,
         "is_pending": false,
         "expires_at": "2026-11-28T19:00:00Z",
-        "is_expired": false
+        "is_expired": false,
+        "scope": "openid profile offline_access",
+        "updated_at": "2026-11-28T18:30:00Z",
+        "cooldown_until": null,
+        "requests_last_minute": 14
       }
     ]
   },
@@ -822,7 +829,7 @@ Returns the health and validity status of all signed-in organization admin token
 }
 ```
 - **Error Responses:**
-  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or non-admin token.
+  - `401 Unauthorized` / `403 Forbidden`: Missing/invalid token or a token without the `if_login` scope.
 
 ---
 

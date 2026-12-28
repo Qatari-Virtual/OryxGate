@@ -77,6 +77,10 @@ class Settings(BaseSettings):
         ...,
         description="List of privileged Bearer tokens permitted for admin actions and force_refresh.",
     )
+    if_login_api_tokens: Annotated[list[SecretStr], NoDecode] = Field(
+        default_factory=list,
+        description="Gateway tokens that may also handle Infinite Flight admin logins.",
+    )
 
     # Infinite Flight Upstream Integration
     if_api_key: SecretStr = Field(
@@ -179,7 +183,7 @@ class Settings(BaseSettings):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
-    @field_validator("gateway_api_tokens", "admin_api_tokens", mode="before")
+    @field_validator("gateway_api_tokens", "admin_api_tokens", "if_login_api_tokens", mode="before")
     @classmethod
     def validate_token_list(cls, value: Any) -> list[SecretStr]:
         """Normalize token inputs from strings or lists into SecretStr collections."""
@@ -214,6 +218,11 @@ class Settings(BaseSettings):
     def raw_admin_api_tokens(self) -> list[str]:
         """Return unmasked list of admin API token strings for constant-time comparisons."""
         return [t.get_secret_value() for t in self.admin_api_tokens]
+
+    @property
+    def raw_if_login_api_tokens(self) -> list[str]:
+        """Return unmasked list of login-capable token strings for constant-time comparisons."""
+        return [t.get_secret_value() for t in self.if_login_api_tokens]
 
     def __getattr__(self, name: str) -> Any:
         """Support case-insensitive / uppercase attribute access (e.g. settings.DB_HOST)."""

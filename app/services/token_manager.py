@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,23 @@ logger = logging.getLogger("oryxgate.services.token_manager")
 DEFAULT_IF_AUTH_BASE_URL = "https://api.infiniteflight.com/auth/v2"
 
 __all__ = ["IFLiveAuthError", "ServerTokenProvider", "TokenLease", "TokenManager"]
+
+
+REQUEST_WINDOW_SECONDS = 60.0
+
+# When each admin's token was used. Shared by every TokenManager of this process (one worker).
+_request_log: dict[int, deque[float]] = {}
+
+
+def reset_request_log() -> None:
+    """Forget all recorded requests."""
+    _request_log.clear()
+
+
+def _prune(times: deque[float]) -> None:
+    oldest = time.monotonic() - REQUEST_WINDOW_SECONDS
+    while times and times[0] <= oldest:
+        times.popleft()
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +86,24 @@ class TokenManager:
         existing = self._cooldowns.get(pilot_id, 0.0)
         if until > existing:
             self._cooldowns[pilot_id] = until
+
+    def record_request(self, pilot_id: int) -> None:
+        """Count one call to Infinite Flight made with this admin's token."""
+        times = _request_log.setdefault(pilot_id, deque())
+        _prune(times)
+        times.append(time.monotonic())
+
+    def requests_last_minute(self) -> dict[int, int]:
+        """Calls per admin in the last 60 seconds, for those with any."""
+        for times in _request_log.values():
+            _prune(times)
+        return {pilot_id: len(times) for pilot_id, times in _request_log.items() if times}
+
+    def cooldown_until(self) -> dict[int, datetime]:
+        """When each rate-limited admin is used again."""
+        self._prune_expired_cooldowns()
+        now, clock = datetime.now(UTC), time.monotonic()
+        return {pid: now + timedelta(seconds=until - clock) for pid, until in self._cooldowns.items()}
 
     def has_available_token(self) -> bool:
         """Return True if at least one recently-seen valid admin is not on rate-limit cooldown."""

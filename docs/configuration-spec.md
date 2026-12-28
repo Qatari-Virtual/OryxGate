@@ -50,6 +50,8 @@ The sign-in service has its own settings (`AUTH_*`), listed in [identity-service
 
 ## 3. Ingestion & Validation Rules
 
+- `IF_LOGIN_API_TOKENS` (optional, default empty, secret): gateway tokens that may also start an Infinite Flight admin login and read the login status (`if_login` scope), without any other admin right. Same formats as `GATEWAY_API_TOKENS`; a token must be listed in both.
+
 1. **Token Ingestion Flexibility & Strict Parsing:**
    `GATEWAY_API_TOKENS` and `ADMIN_API_TOKENS` accept:
    - Comma-delimited strings: `"token1,token2, token3"`
