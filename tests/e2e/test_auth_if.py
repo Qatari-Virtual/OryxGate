@@ -16,6 +16,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.v1.auth import (
     PendingPKCEStore,
+    get_history_db,
     get_pending_pkce_store,
     get_token_manager,
     get_token_model,
@@ -712,3 +713,26 @@ async def test_if_login_token_gets_no_other_admin_rights() -> None:
     )
     assert caller.has_scope("if_login")
     assert not caller.is_admin
+
+
+async def test_if_history_needs_permission_and_a_known_range(
+    if_auth_client: AsyncClient,
+    token_model: InMemoryTokenModel,
+) -> None:
+    class Db:
+        async def execute(self, query: str, args: tuple[Any, ...]) -> int:
+            return 0
+
+        async def fetch_all(self, query: str, args: tuple[Any, ...] = ()) -> list[Any]:
+            return []
+
+    app = if_auth_client._transport.app  # type: ignore[attr-defined]
+    app.dependency_overrides[get_history_db] = Db
+
+    assert (await if_auth_client.get("/api/v1/auth/if/history")).status_code == 401
+    bad = await if_auth_client.get("/api/v1/auth/if/history?range=2y", headers=OPS)
+    assert bad.status_code == 400
+    resp = await if_auth_client.get("/api/v1/auth/if/history", headers=OPS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["range"] == "30m"
+    assert len(resp.json()["data"]["points"]) == 30
