@@ -259,6 +259,9 @@ def _find_nearest_airport_icao(
         if not coords or len(coords) != 2:
             continue
         a_lat, a_lon = coords
+        # One degree of latitude is 60 NM, so most airports are out without the exact distance.
+        if abs(a_lat - telemetry.latitude) * 60.0 > max_distance_nm + 1.0:
+            continue
         if is_null_island(a_lat, a_lon):
             continue
         try:

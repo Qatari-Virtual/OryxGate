@@ -360,6 +360,12 @@ class TestDefaultFleetFetcherWiring:
                     "registration": "A7-BCD",
                     "visibility": 2,
                 },
+                {
+                    "id": "ac-4",
+                    "aircraftId": "liv-4",
+                    "registration": "A7-BAA",
+                    "visibility": 1,
+                },
             ]
         )
         mock_if.list_organization_members = AsyncMock(
@@ -404,6 +410,18 @@ class TestDefaultFleetFetcherWiring:
                     "lastPilotUsername": "PilotTwo",
                     "updatedAt": "2026-12-03T14:00:00Z",
                 }
+            if ac_id == "ac-4":
+                return {
+                    "id": "ac-4",
+                    "state": 1,
+                    "isOnGround": True,
+                    "latitude": 25.27,
+                    "longitude": 51.61,
+                    "altitude": 13.0,
+                    "heading": 0.0,
+                    "speed": 0.0,
+                    "updatedAt": "2026-12-03T14:59:00Z",
+                }
             return {
                 "id": ac_id,
                 "state": 2,
@@ -428,7 +446,11 @@ class TestDefaultFleetFetcherWiring:
         data = resp.json()["data"]
         assert data["active_flights_count"] == 1
         assert data["stopped_aircraft_count"] == 1
-        assert data["parked_aircraft_count"] == 1
+        nearest = {ac["registration"]: ac["nearest_airport_icao"] for ac in data["aircraft"]}
+        assert nearest["A7-BAA"] == "OTHH"
+        assert nearest["A7-ANN"] is None
+        assert nearest["A7-APC"] is None
+        assert data["parked_aircraft_count"] == 2
 
         by_reg = {ac["registration"]: ac for ac in data["aircraft"]}
         assert by_reg["A7-ANN"]["multiplayer"]["session_name"] == "Expert Server"

@@ -28,6 +28,7 @@ from app.models.fleet import (
 )
 from app.models.health import ResponseMeta
 from app.models.oauth import IFLiveTokensModel, normalize_utc_datetime
+from app.services.airports import load_airport_coords
 from app.services.fleet_fusion import (
     FleetEvent,
     FleetEventTracker,
@@ -543,6 +544,7 @@ def get_fleet_fetcher(
                 schedules_by_aircraft=schedules_by_aircraft,
                 known_org_member_ids=known_org_member_ids,
                 v3_positions_by_aircraft=v3_positions_by_aircraft,
+                airport_coords=load_airport_coords(),
                 get_flight_route=_cached_route,
                 get_parked_route=_parked_route,
                 get_hangar_route=_hangar_route,
