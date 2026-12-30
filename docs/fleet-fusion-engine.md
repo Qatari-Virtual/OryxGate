@@ -161,6 +161,21 @@ When a pilot leaves Infinite Flight or AP+ holds at Top of Descent, the multipla
 
 ---
 
+## 5b. Hangared Aircraft
+
+Infinite Flight moves an aircraft to the virtual hangar (`visibility == 2`) after it has been parked for some hours. No v3 position is requested for it. Every aircraft in the snapshot has `is_hangared`; `state` and `is_on_ground` do not change.
+
+A parked aircraft without a position gets `telemetry` from, in this order:
+
+1. **Its track** (hangared only): the last point of the persistent aircraft's own track (flight ID = aircraft ID), if it is at a standstill. Read with `asyncio.Semaphore(2)` and cached for **1 hour**, failures included, because a hangared aircraft's track does not change.
+2. **The last position seen** while it was on the ground, kept in the in-memory cache for up to 30 days.
+
+A hangared aircraft also gets `next_departure_icao`: the departure airport of its first open schedule (lowest `sequence`). Clients use it when there is no `telemetry`, and show the aircraft as in the virtual hangar when both are missing.
+
+Infinite Flight live data is **never stored** outside the cache: a restart forgets the remembered positions.
+
+---
+
 ## 6. Architectural Boundary: Stateless Observer vs. Stateful Incident Manager
 
 It is vital to draw a clean boundary between OryxGate and the Oryxie Discord bot:

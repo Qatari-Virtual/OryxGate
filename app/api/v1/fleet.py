@@ -37,6 +37,7 @@ from app.services.fleet_fusion import (
     is_inactive_schedule_status,
     normalize_schedule_status,
 )
+from app.services.parked_positions import remember_and_fill
 from app.services.schedule_reorder import ReorderError, reorder_schedules
 from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
@@ -57,6 +58,7 @@ _LIVE_KEY_PREFIXES = (
 )
 MIN_LIVE_FLIGHTS_TTL_SECONDS = 20.0
 PARKED_ROUTE_TTL_SECONDS = 600.0
+HANGAR_ROUTE_TTL_SECONDS = 3600.0
 WARMER_IDLE_TIMEOUT_SECONDS = 180.0
 
 FleetFetcher = Callable[[], Awaitable[LiveFleetSnapshot]]
@@ -491,13 +493,29 @@ def get_fleet_fetcher(
                     )
                     return list(route_res.value)
 
+                # Failures are cached too, so a track that is gone is not asked for on every refresh.
+                async def _hangar_route(session_id: str, flight_id: str) -> list[dict[str, Any]]:
+                    async def _fetch_route() -> list[dict[str, Any]]:
+                        try:
+                            return await if_client.get_flight_route(session_id, flight_id)
+                        except Exception as exc:
+                            logger.info("No track for hangared aircraft %s: %s", flight_id, exc)
+                            return []
+
+                    route_res = await cache.get_or_fetch(
+                        f"upstream:v2:hangar-route:{flight_id}",
+                        _fetch_route,
+                        ttl=HANGAR_ROUTE_TTL_SECONDS,
+                    )
+                    return list(route_res.value)
+
                 # Any open session serves the track of a flight that has left.
                 route_session = next(
                     (s for s in sessions_list if "expert" in str(s.get("name") or "").lower()),
                     sessions_list[0] if sessions_list else {},
                 )
 
-                return await service.fuse_fleet(
+                snapshot = await service.fuse_fleet(
                     aircraft_list=aircraft_list,
                     candidate_flights=candidate_flights,
                     schedules_by_aircraft=schedules_by_aircraft,
@@ -505,11 +523,13 @@ def get_fleet_fetcher(
                     v3_positions_by_aircraft=v3_positions_by_aircraft,
                     get_flight_route=_cached_route,
                     get_parked_route=_parked_route,
+                    get_hangar_route=_hangar_route,
                     route_session_id=str(
                         route_session.get("id") or route_session.get("sessionId") or ""
                     )
                     or None,
                 )
+                return remember_and_fill(cache, snapshot)
         finally:
             await db.close()
 

@@ -434,6 +434,7 @@ class TestDefaultFleetFetcherWiring:
         assert by_reg["A7-ANN"]["multiplayer"]["session_name"] == "Expert Server"
         assert by_reg["A7-APC"]["state"] == "STOPPED"
         assert by_reg["A7-BCD"]["state"] == "ON_GROUND"
+        assert by_reg["A7-BCD"]["is_hangared"] is True
         # Hangared aircraft (visibility == 2) should not have its position queried
         queried_ids = [call.args[0] for call in mock_if.get_aircraft_position.call_args_list]
         assert "ac-3" not in queried_ids
