@@ -9,6 +9,7 @@ import aiomysql
 import pytest
 
 from app.config import Settings
+from app.core.exceptions import MonitorStoreError
 from app.models.monitors import (
     WAITING,
     MonitorLifecycle,
@@ -16,11 +17,7 @@ from app.models.monitors import (
     MonitorType,
     ScheduleMonitor,
 )
-from app.repositories.monitors import (
-    AircraftAlertsRepository,
-    MonitorsRepository,
-    MonitorStoreError,
-)
+from app.repositories.monitors import AircraftAlertsRepository, MonitorsRepository
 from app.upstream.database import DatabaseManager
 from tests.monitor_store import MonitorStore
 

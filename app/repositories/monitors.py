@@ -11,6 +11,7 @@ from typing import Any
 
 import aiomysql
 
+from app.core.exceptions import MonitorStoreError
 from app.models.monitors import (
     OPEN,
     AircraftAlert,
@@ -37,10 +38,6 @@ _NEEDS_NOTIFICATION = (
     "TIMESTAMPDIFF(MINUTE, timer_started_at, %s) >= COALESCE(limit_hours, 0) * 60 - %s)))"
 )
 _ACK_COLUMNS = ("warning_sent_at", "warning_attempts", "alert_channel_id", "alert_message_id")
-
-
-class MonitorStoreError(Exception):
-    """The database failed or the monitor tables are missing."""
 
 
 @asynccontextmanager

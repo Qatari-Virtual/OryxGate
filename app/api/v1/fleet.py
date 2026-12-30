@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache, CacheLookupResult
-from app.core.exceptions import current_iso_timestamp, get_request_id
+from app.core.exceptions import MonitorStoreError, current_iso_timestamp, get_request_id
 from app.core.security import CallerContext, get_current_token, require_scope
 from app.models.fleet import (
     AircraftState,
@@ -29,7 +29,7 @@ from app.models.fleet import (
 from app.models.health import ResponseMeta
 from app.models.monitors import OPEN, MonitorLifecycle, MonitorSnapshot
 from app.models.oauth import IFLiveTokensModel, normalize_utc_datetime
-from app.repositories.monitors import MonitorsRepository, MonitorStoreError, utc_now
+from app.repositories.monitors import MonitorsRepository, utc_now
 from app.services.airports import load_airport_coords
 from app.services.fleet_fusion import (
     FleetEvent,

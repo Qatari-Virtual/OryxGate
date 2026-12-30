@@ -12,10 +12,10 @@ from httpx import AsyncClient
 from app.api.v1.fleet import get_fleet_claim_provider, get_monitors_repository
 from app.api.v1.monitor_source import GatewayMonitorSource
 from app.config import Settings
-from app.core.exceptions import IFLiveAPIError
+from app.core.exceptions import IFLiveAPIError, MonitorStoreError
 from app.models.fleet import AircraftState, LiveAircraftState, PilotMetadata, ScheduleMetadata
 from app.models.monitors import MonitorType, ScheduleMonitor
-from app.repositories.monitors import MonitorsRepository, MonitorStoreError, utc_now
+from app.repositories.monitors import MonitorsRepository, utc_now
 from app.services.token_manager import TokenLease, TokenManager
 from tests.monitor_store import MonitorStore
 
