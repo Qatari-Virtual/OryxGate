@@ -98,6 +98,9 @@ class LiveAircraftState(BaseModel):
     is_actively_flying: bool = Field(
         default=False, description="Whether the aircraft is actively flying in multiplayer"
     )
+    is_hangared: bool = Field(
+        default=False, description="Whether the aircraft is in the virtual hangar"
+    )
     telemetry: AircraftTelemetry | None = Field(
         default=None, description="Current or last-known aircraft telemetry"
     )

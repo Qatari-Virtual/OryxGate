@@ -672,6 +672,7 @@ class LiveFleetService:
         airport_coords: Mapping[str, tuple[float, float]] | None = None,
         get_flight_route: RouteFetcher | None = None,
         get_parked_route: RouteFetcher | None = None,
+        get_hangar_route: RouteFetcher | None = None,
         route_session_id: str | None = None,
         v3_positions_by_aircraft: Mapping[str, Mapping[str, Any]] | None = None,
         now: datetime | None = None,
@@ -749,6 +750,18 @@ class LiveFleetService:
         if get_parked_route is not None:
             consolidated = await _add_rest_times(consolidated, get_parked_route)
 
+        hangared = {
+            _extract_id(ac, "id", "aircraft_id") for ac in aircraft_list if _is_hangared(ac)
+        }
+        consolidated = [
+            state.model_copy(update={"is_hangared": True}) if state.aircraft_id in hangared else state
+            for state in consolidated
+        ]
+        if get_hangar_route is not None and route_session_id:
+            consolidated = await _add_hangar_positions(
+                consolidated, get_hangar_route, route_session_id
+            )
+
         return LiveFleetSnapshot.from_aircraft(consolidated, generated_at=now_utc)
 
 
@@ -784,6 +797,30 @@ async def _add_rest_times(
         except Exception:
             return state
         return state.model_copy(update={"on_ground_since": _rest_time(points)})
+
+    return list(await asyncio.gather(*(_add(state) for state in states)))
+
+
+async def _add_hangar_positions(
+    states: list[LiveAircraftState], get_route: RouteFetcher, session_id: str
+) -> list[LiveAircraftState]:
+    """Place hangared aircraft where their own track came to a standstill."""
+    semaphore = asyncio.Semaphore(BREADCRUMB_CONCURRENCY_LIMIT)
+
+    async def _add(state: LiveAircraftState) -> LiveAircraftState:
+        if not state.is_hangared or state.telemetry is not None:
+            return state
+        try:
+            async with semaphore:
+                point = _latest_valid_breadcrumb(await get_route(session_id, state.aircraft_id))
+        except Exception:
+            return state
+        if point is None:
+            return state
+        speed = _extract_float(point, "groundSpeed", "ground_speed", "speed")
+        if speed is None or speed > _STANDSTILL_KNOTS:
+            return state
+        return state.model_copy(update={"telemetry": _extract_telemetry(point, zero_motion=True)})
 
     return list(await asyncio.gather(*(_add(state) for state in states)))
 

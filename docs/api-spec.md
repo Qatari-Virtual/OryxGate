@@ -163,6 +163,7 @@ Serves the lightweight Developer Verification Web UI HTML page for visually insp
 ### 3.2. Live Fleet & Telemetry
 
 #### `GET /api/v1/fleet/live`
+- `is_hangared`: the aircraft is in Infinite Flight's virtual hangar. It keeps the `telemetry` of where it was last parked when that is known ([fleet-fusion-engine.md](fleet-fusion-engine.md) section 5b).
 Returns the consolidated live snapshot of the entire organization fleet, including parked ground aircraft, active multiplayer flights, and stopped aircraft.
 - **Auth Required:** Yes
 - **Query Parameters:**
@@ -190,6 +191,7 @@ Returns the consolidated live snapshot of the entire organization fleet, includi
         "is_on_ground": false,
         "is_stopped": false,
         "is_actively_flying": true,
+        "is_hangared": false,
         "telemetry": {
           "latitude": 25.2609,
           "longitude": 51.5651,

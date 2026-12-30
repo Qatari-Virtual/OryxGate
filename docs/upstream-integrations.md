@@ -102,7 +102,7 @@ Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.
   - *Note:* Roster objects contain **no** live position, `isOnGround`, `state`, or pilot fields.
 - **`AircraftPosition` (`GET /live/aircraft/{aircraftId}/position`):**
   - `id` (uuid), `state` (`AircraftPersistenceState`: `0 Unknown, 1 OnGround, 2 InFlight, 3 Cancelled, 4 Stopped, 5 Maintenance`), `isOnGround` (bool), `latitude`, `longitude`, `altitude`, `heading`, `speed`, `verticalSpeed`, `lastPilotId` (uuid?), `lastPilotUsername` (string?), `updatedAt` (UTC ISO 8601).
-  - *Caching & Throttling:* Per-aircraft position calls are cached for `>= 30s` (`CACHE_TTL_POSITIONS`), bounded by `asyncio.Semaphore(4)`, skipped for hangared aircraft (`visibility == 2`), and degrade gracefully to `None` on individual upstream failures.
+  - *Caching & Throttling:* Per-aircraft position calls are cached for `>= 30s` (`CACHE_TTL_POSITIONS`), bounded by `asyncio.Semaphore(4)`, skipped for hangared aircraft (see [fleet-fusion-engine.md](fleet-fusion-engine.md) section 5b; `visibility == 2`), and degrade gracefully to `None` on individual upstream failures.
 - **`OrganizationMember` (`GET /live/organizations/{organizationId}/members`):**
   - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
 - **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
