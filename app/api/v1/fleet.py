@@ -529,7 +529,7 @@ def get_fleet_fetcher(
                     )
                     or None,
                 )
-                return await remember_and_fill(db, snapshot)
+                return remember_and_fill(cache, snapshot)
         finally:
             await db.close()
 

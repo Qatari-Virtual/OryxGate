@@ -168,11 +168,11 @@ Infinite Flight moves an aircraft to the virtual hangar (`visibility == 2`) afte
 A parked aircraft without a position gets `telemetry` from, in this order:
 
 1. **Its track** (hangared only): the last point of the persistent aircraft's own track (flight ID = aircraft ID), if it is at a standstill. Read with `asyncio.Semaphore(2)` and cached for **1 hour**, failures included, because a hangared aircraft's track does not change.
-2. **The last position OryxGate saw**, from `oryxgate_parked_positions` (`deploy/sql/parked_positions.sql`, created by hand).
+2. **The last position seen** while it was on the ground, kept in the in-memory cache for up to 30 days.
 
-Without either, `telemetry` stays `null`.
+Without either, `telemetry` stays `null`, and clients show the aircraft as in the virtual hangar.
 
-Every position of an aircraft `ON_GROUND` is saved to the table when it is new or has moved. This is the one thing the live fleet stores: if the table is missing or the database fails, a warning is logged and the snapshot is served without it.
+Infinite Flight live data is **never stored** outside the cache: a restart forgets the remembered positions.
 
 ---
 

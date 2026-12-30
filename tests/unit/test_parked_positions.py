@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from app.core.cache import AsyncTTLCache
 from app.models.fleet import (
     AircraftState,
     AircraftTelemetry,
@@ -66,22 +67,6 @@ class TestHangaredAircraft:
         assert calls == []
 
 
-class _Db:
-    def __init__(self, rows: list[dict[str, Any]] | None = None, fail: bool = False) -> None:
-        self.rows = rows or []
-        self.fail = fail
-        self.saved: list[tuple[Any, ...]] = []
-
-    async def fetch_all(self, _query: str) -> list[dict[str, Any]]:
-        if self.fail:
-            raise RuntimeError("Table 'oryxgate_parked_positions' doesn't exist")
-        return self.rows
-
-    async def execute(self, _query: str, params: tuple[Any, ...]) -> int:
-        self.saved.append(params)
-        return 1
-
-
 def _snapshot(
     telemetry: AircraftTelemetry | None, state: AircraftState = AircraftState.ON_GROUND
 ) -> LiveFleetSnapshot:
@@ -98,41 +83,27 @@ def _snapshot(
     )
 
 
-ROW = {"aircraft_id": "ac-1", "latitude": -37.0, "longitude": 174.8, "altitude": 20.0, "heading": 90.0}
 HERE = AircraftTelemetry(latitude=-37.0, longitude=174.8, altitude=20.0, heading=90.0)
 
 
 class TestRememberedPositions:
-    async def test_a_parked_position_is_saved(self) -> None:
-        db = _Db()
+    def test_a_missing_position_is_the_last_one_seen(self) -> None:
+        cache = AsyncTTLCache()
+        remember_and_fill(cache, _snapshot(HERE))
 
-        await remember_and_fill(db, _snapshot(HERE))
+        snapshot = remember_and_fill(cache, _snapshot(None))
 
-        assert db.saved == [("ac-1", -37.0, 174.8, 20.0, 90.0)]
+        assert snapshot.aircraft[0].telemetry == HERE
 
-    async def test_an_unmoved_aircraft_is_not_saved_again(self) -> None:
-        db = _Db([ROW])
-
-        await remember_and_fill(db, _snapshot(HERE))
-
-        assert db.saved == []
-
-    async def test_a_missing_position_is_filled_from_the_table(self) -> None:
-        snapshot = await remember_and_fill(_Db([ROW]), _snapshot(None))
-
-        telemetry = snapshot.aircraft[0].telemetry
-        assert telemetry is not None
-        assert (telemetry.latitude, telemetry.longitude) == (-37.0, 174.8)
-
-    async def test_a_flying_aircraft_is_left_alone(self) -> None:
-        db = _Db([ROW])
-
-        snapshot = await remember_and_fill(db, _snapshot(None, AircraftState.IN_FLIGHT))
+    def test_an_aircraft_never_seen_has_no_position(self) -> None:
+        snapshot = remember_and_fill(AsyncTTLCache(), _snapshot(None))
 
         assert snapshot.aircraft[0].telemetry is None
-        assert db.saved == []
 
-    async def test_a_database_failure_serves_the_snapshot_as_it_is(self) -> None:
-        snapshot = await remember_and_fill(_Db(fail=True), _snapshot(None))
+    def test_a_flying_aircraft_is_left_alone(self) -> None:
+        cache = AsyncTTLCache()
+        remember_and_fill(cache, _snapshot(HERE))
+
+        snapshot = remember_and_fill(cache, _snapshot(None, AircraftState.IN_FLIGHT))
 
         assert snapshot.aircraft[0].telemetry is None
