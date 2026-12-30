@@ -72,6 +72,35 @@ class ScheduleMetadata(BaseModel):
     crew: list[PilotMetadata] = Field(
         default_factory=list, description="Assigned crew members on this schedule"
     )
+    sequence: int | None = Field(default=None, description="Schedule sequence order")
+    is_timeless: bool | None = Field(
+        default=None, description="Whether the schedule has no fixed departure time"
+    )
+    scheduled_departure_utc: datetime | None = Field(
+        default=None, description="Scheduled departure UTC timestamp"
+    )
+    actual_departure_utc: datetime | None = Field(
+        default=None, description="Actual departure UTC timestamp"
+    )
+    actual_arrival_utc: datetime | None = Field(
+        default=None, description="Actual arrival UTC timestamp"
+    )
+    updated_at: datetime | None = Field(
+        default=None, description="Last schedule update UTC timestamp"
+    )
+
+    @field_validator(
+        "scheduled_departure_utc",
+        "actual_departure_utc",
+        "actual_arrival_utc",
+        "updated_at",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_schedule_datetimes_utc(cls, v: Any) -> datetime | None:
+        if v is None:
+            return None
+        return normalize_utc_datetime(v)
 
 
 class OrganizationScheduleItem(ScheduleMetadata):
@@ -79,7 +108,6 @@ class OrganizationScheduleItem(ScheduleMetadata):
 
     aircraft_id: str | None = Field(default=None, description="Organization aircraft UUID")
     registration: str | None = Field(default=None, description="Resolved airframe registration")
-    sequence: int | None = Field(default=None, description="Schedule sequence order")
 
 
 class LiveAircraftState(BaseModel):
@@ -99,10 +127,26 @@ class LiveAircraftState(BaseModel):
         default=False, description="Whether the aircraft is actively flying in multiplayer"
     )
     is_hangared: bool = Field(
-        default=False, description="Whether the aircraft is in the virtual hangar"
+        default=False, description="Whether IF v3 visibility reports the aircraft as Hangared (2)"
     )
     next_departure_icao: str | None = Field(
         default=None, description="Where a hangared aircraft's next scheduled flight leaves from"
+    )
+    is_parked: bool = Field(
+        default=False,
+        description="Whether aircraft is ON_GROUND and not hangared, maintenance, or stopped",
+    )
+    v3_state: str | None = Field(
+        default=None,
+        description="Normalized IF v3 persistence state (Unknown, OnGround, InFlight, Cancelled, Stopped, Maintenance)",
+    )
+    position_updated_at: datetime | None = Field(
+        default=None,
+        description="UTC timestamp from IF v3 AircraftPosition.updatedAt",
+    )
+    nearest_airport_icao: str | None = Field(
+        default=None,
+        description="Nearest airport ICAO within 25 NM when on ground; null if airborne or invalid",
     )
     telemetry: AircraftTelemetry | None = Field(
         default=None, description="Current or last-known aircraft telemetry"
@@ -134,7 +178,7 @@ class LiveAircraftState(BaseModel):
         default=None, description="Human-readable stopped duration (e.g. '1.2h ago')"
     )
 
-    @field_validator("stopped_since", "on_ground_since", mode="before")
+    @field_validator("stopped_since", "on_ground_since", "position_updated_at", mode="before")
     @classmethod
     def _coerce_stopped_since_utc(cls, v: Any) -> datetime | None:
         if v is None:

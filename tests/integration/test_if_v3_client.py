@@ -95,6 +95,36 @@ def token_manager(token_model: FakeTokenModel) -> TokenManager:
 
 
 @respx.mock
+async def test_get_aircraft_flights_passes_pagination(token_manager: TokenManager) -> None:
+    """get_aircraft_flights fetches GET /live/aircraft/{id}/flights with optional pagination."""
+    route = respx.get(f"{V3_BASE}/live/aircraft/ac-1/flights").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "errorCode": 0,
+                "result": {
+                    "items": [
+                        {
+                            "id": "flt-log-1",
+                            "actualDepartureUtc": "2026-12-24T10:00:00Z",
+                            "actualArrivalUtc": None,
+                        }
+                    ],
+                    "totalPages": 1,
+                },
+            },
+        )
+    )
+    async with IFLiveClient(token_manager, organization_id=ORG_ID, jitter=False) as client:
+        flights = await client.get_aircraft_flights("ac-1", page=1, page_size=10)
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["page"] == "1"
+    assert route.calls[0].request.url.params["pageSize"] == "10"
+    assert len(flights) == 1
+    assert flights[0]["id"] == "flt-log-1"
+
+
+@respx.mock
 async def test_v3_methods_and_token_rotation(token_manager: TokenManager) -> None:
     """All three v3 methods return parsed responses and rotate across valid admin tokens."""
     aircraft_route = respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(
