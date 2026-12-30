@@ -182,3 +182,155 @@ class LiveFleetSnapshot(BaseModel):
             aircraft=aircraft,
             generated_at=generated_at or datetime.now(UTC),
         )
+
+
+class PilotFlightTimeEntry(BaseModel):
+    """One period an Infinite Flight pilot was in control of a flight log leg."""
+
+    user_id: str = Field(..., min_length=1, description="Infinite Flight user UUID of the pilot")
+    username: str | None = Field(
+        default=None, description="Current public username, if available"
+    )
+    flight_time_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Seconds this pilot was in control during this period",
+    )
+    start_seconds: float | None = Field(
+        default=None,
+        description="Aircraft flight time since engine start, in seconds, when this period started",
+    )
+    end_seconds: float | None = Field(
+        default=None,
+        description=(
+            "Aircraft flight time since engine start, in seconds, at the last update; "
+            "null until the first update"
+        ),
+    )
+
+
+class AircraftFlightEntry(BaseModel):
+    """One Infinite Flight flight log leg of an organization aircraft (GATE-12)."""
+
+    flight_id: str | None = Field(
+        default=None,
+        description="Flight log entry UUID (the Live flight ID for most flights)",
+    )
+    registration: str | None = Field(
+        default=None,
+        description="Airframe's current organization registration, resolved from the roster",
+    )
+    callsign: str | None = Field(
+        default=None,
+        description="Callsign Infinite Flight recorded for this leg (registration flown at the time)",
+    )
+    origin_icao: str | None = Field(default=None, description="Departure airport ICAO code")
+    destination_icao: str | None = Field(
+        default=None,
+        description="Arrival airport ICAO code (or nearest airport at the last update)",
+    )
+    actual_departure_utc: datetime | None = Field(
+        default=None, description="Takeoff time in UTC; null when the leg never took off"
+    )
+    actual_arrival_utc: datetime | None = Field(
+        default=None, description="Landing time in UTC; null while the leg is active"
+    )
+    status: str | None = Field(
+        default=None,
+        description="Normalized flight log status: Active, Completed, or Cancelled",
+    )
+    flight_time_minutes: float = Field(
+        default=0.0, ge=0.0, description="Flight time of this leg in minutes"
+    )
+    crew: list[PilotMetadata] = Field(
+        default_factory=list,
+        description="Each pilot who flew this leg, in the order they joined",
+    )
+    pilot_flight_times: list[PilotFlightTimeEntry] = Field(
+        default_factory=list,
+        description="One entry per control period, in time order",
+    )
+
+    @field_validator("actual_departure_utc", "actual_arrival_utc", mode="before")
+    @classmethod
+    def _coerce_flight_times_utc(cls, v: Any) -> datetime | None:
+        if v is None:
+            return None
+        return normalize_utc_datetime(v)
+
+
+class AircraftFlightLogData(BaseModel):
+    """Payload data for GET /api/v1/fleet/aircraft/{registration_or_id}/flights."""
+
+    aircraft_id: str = Field(..., min_length=1, description="Organization aircraft UUID")
+    registration: str | None = Field(default=None, description="Airframe registration")
+    page: int = Field(..., ge=1, description="Requested one-based page number")
+    page_size: int = Field(..., ge=1, description="Requested flights per page (1-100)")
+    total_count: int = Field(..., ge=0, description="Flights on all pages of the log")
+    total_pages: int = Field(..., ge=0, description="Total pages of the log")
+    count: int = Field(..., ge=0, description="Flights on this page")
+    fetched_at: datetime | None = Field(
+        default=None,
+        description="UTC time this page was last fetched from Infinite Flight",
+    )
+    flights: list[AircraftFlightEntry] = Field(
+        default_factory=list, description="Flight log legs on this page, newest first"
+    )
+
+
+class FleetAircraftFlights(BaseModel):
+    """Flights of one roster aircraft inside a requested window (GATE-12)."""
+
+    aircraft_id: str = Field(..., min_length=1, description="Organization aircraft UUID")
+    registration: str | None = Field(default=None, description="Airframe registration")
+    count: int = Field(..., ge=0, description="Flights of this aircraft inside the window")
+    fetched_at: datetime | None = Field(
+        default=None,
+        description="UTC time this aircraft's oldest used page was fetched",
+    )
+    flights: list[AircraftFlightEntry] = Field(
+        default_factory=list,
+        description="Flights that departed at or after `since`, newest first",
+    )
+
+
+class MissingAircraftInfo(BaseModel):
+    """A roster aircraft whose log could not be read for the window."""
+
+    aircraft_id: str = Field(..., min_length=1, description="Organization aircraft UUID")
+    registration: str | None = Field(default=None, description="Airframe registration")
+    reason: str = Field(
+        ...,
+        description=(
+            "Why the log was not read: rate_limited, upstream_error, or page_limit"
+        ),
+    )
+
+
+class FleetFlightsData(BaseModel):
+    """Payload data for GET /api/v1/fleet/flights."""
+
+    since: datetime = Field(..., description="Window start (flights departing at or after this)")
+    complete: bool = Field(
+        default=True, description="False when missing_aircraft is not empty; ask again later"
+    )
+    count: int = Field(..., ge=0, description="Total flights returned across the fleet")
+    oldest_fetched_at: datetime | None = Field(
+        default=None,
+        description="Oldest per-aircraft fetched_at in this response; null when nothing was read",
+    )
+    aircraft: list[FleetAircraftFlights] = Field(
+        default_factory=list,
+        description="Every roster aircraft whose log was read, in roster order",
+    )
+    missing_aircraft: list[MissingAircraftInfo] = Field(
+        default_factory=list,
+        description="Roster aircraft that could not be read, in roster order",
+    )
+
+    @field_validator("since", "oldest_fetched_at", mode="before")
+    @classmethod
+    def _coerce_window_times_utc(cls, v: Any) -> datetime | None:
+        if v is None:
+            return None
+        return normalize_utc_datetime(v)

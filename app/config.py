@@ -179,6 +179,13 @@ class Settings(BaseSettings):
         default=60,
         description="Cache TTL for IF v3 organization schedules (60s).",
     )
+    cache_ttl_flight_log: int = Field(
+        default=300,
+        description=(
+            "Cache TTL for IF v3 per-aircraft flight log pages, clamped to the "
+            "Infinite Flight data-rule window of 300-3600 seconds."
+        ),
+    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

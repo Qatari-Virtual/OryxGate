@@ -496,6 +496,146 @@ Returns all schedules for a single organization aircraft, backed by the cached I
 - **Response (200 OK):** Same envelope as `GET /api/v1/fleet/schedules`.
 - **Error Responses:** `404 AIRCRAFT_NOT_FOUND` if `registration_or_id` does not match any aircraft in the organization roster.
 
+#### `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`
+Returns one aircraft's Infinite Flight flight log — completed and active legs, newest first — with the pilots who flew each leg and how long each of them was in control. Backed on demand by IF v3 `GET /live/aircraft/{aircraftId}/flights` ([upstream-integrations.md](upstream-integrations.md)).
+- **Auth Required:** Yes (`read` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
+- **Query Parameters:**
+  - `page` (integer, optional, default `1`): One-based page number of the log.
+  - `page_size` (integer, optional, default `25`): Flights per page, `1`–`100`.
+- **Data rules (Infinite Flight usage and data rules):** the flight log is Infinite Flight data. OryxGate fetches it only when asked and keeps only the **latest upstream response per (aircraft, page, page size) in memory** — for at least **5 minutes** and at most **1 hour** (`CACHE_TTL_FLIGHT_LOG`, default 300, clamped to 300–3600 seconds). Within that window every caller is served from that shared cache. Nothing from the log is written to a database, file, or log, and there is no background warming or backfill.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "page": 1,
+    "page_size": 25,
+    "total_count": 1,
+    "total_pages": 1,
+    "count": 1,
+    "fetched_at": "2026-12-30T12:00:05Z",
+    "flights": [
+      {
+        "flight_id": "0b8cc273-d97d-4223-afac-907d09d8ca8b",
+        "registration": "A7-APA",
+        "callsign": "QTR101",
+        "origin_icao": "OTHH",
+        "destination_icao": "EGLL",
+        "actual_departure_utc": "2026-07-03T18:42:00Z",
+        "actual_arrival_utc": "2026-07-03T23:51:00Z",
+        "status": "Completed",
+        "flight_time_minutes": 309,
+        "crew": [
+          { "user_id": "3f8b28bf-bbb1-4024-80ae-2a0ea9b30685", "username": "Chhettri22" }
+        ],
+        "pilot_flight_times": [
+          {
+            "user_id": "3f8b28bf-bbb1-4024-80ae-2a0ea9b30685",
+            "username": "Chhettri22",
+            "flight_time_seconds": 10800,
+            "start_seconds": 0,
+            "end_seconds": 10800
+          }
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "cached": false,
+    "cache_age_seconds": 0.0,
+    "timestamp": "2026-12-30T12:00:05Z",
+    "request_id": "req_01hxyz126"
+  }
+}
+```
+- **Field notes:**
+  - `registration` is the airframe's current organization registration, resolved from the cached roster; `callsign` is the callsign Infinite Flight recorded for that leg (often the registration flown at the time, e.g. a pre-fleet `N`-number).
+  - `status`: `Active` (leg still in the air), `Completed`, or `Cancelled` (also used when the aircraft crashed). Unknown codes pass through verbatim.
+  - `actual_arrival_utc` is `null` while the leg is still active; `origin_icao` / `destination_icao` can be `null`.
+  - `crew` lists each pilot who flew the leg, in the order they joined. `pilot_flight_times` has one entry per control period, in time order: a pilot who flies, leaves, and returns has several entries; sum `flight_time_seconds` per `user_id` for that pilot's total time on the leg.
+  - `fetched_at` is when this page was last fetched from Infinite Flight (equivalently `meta.timestamp - meta.cache_age_seconds` on a cache hit). Expire derived results when it falls outside your freshness window.
+- **Error Responses:** `401 Unauthorized`; `404 NOT_FOUND` unknown aircraft; `422 Unprocessable Content` (`page < 1` or `page_size` outside 1–100); `429 RATE_LIMITED`, `502 Bad Gateway`, or `503 Service Unavailable` when Infinite Flight is rate-limited, failing, or no admin is signed in.
+
+#### `GET /api/v1/fleet/flights?since=`
+Returns the flights of the whole organization fleet that departed at or after `since`, grouped per aircraft. Used by OryxOps for on-demand staff statistics and for filing Live Fleet PIREPs.
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `since` (string, required): ISO-8601 UTC timestamp. A flight belongs to the window when its `actual_departure_utc` is at or after `since` (a leg still in the air that departed inside the window is included with `actual_arrival_utc: null`). A naive timestamp is read as UTC.
+- **How it reads:** on demand only (no scheduled warming, no backfill). For every aircraft in the cached roster, in roster order, OryxGate reads that aircraft's log newest first and stops at `since` — usually **one upstream request per aircraft** (up to 100 flights each), continuing to older pages only while flights are still newer than `since`, and at most 10 pages per aircraft per call.
+- **Shared cache:** one in-memory cache for all callers — each (aircraft, page) response is single-flighted, so two staff members asking at once do not fetch twice upstream. Responses are kept for at least 5 minutes and at most 1 hour (`CACHE_TTL_FLIGHT_LOG`), latest response only, never persisted. A retry after a partial result refetches only the aircraft that were missing.
+- **Rate limits:** requests are spread over the signed-in admin logins (round-robin, 20 req/min each with Pro) with concurrency at most 2, so live telemetry keeps its budget. The upstream client honours `429` and `Retry-After`; when the whole admin pool is cooling down, the sweep stops instead of hammering.
+- **Partial results:** if the sweep cannot finish in one call, OryxGate returns what it read with `complete: false` and the aircraft it could not read in `missing_aircraft`, so the caller can ask again (already-read aircraft then come from the shared cache).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "since": "2026-12-29T00:00:00Z",
+    "complete": false,
+    "count": 17,
+    "oldest_fetched_at": "2026-12-30T12:00:05Z",
+    "aircraft": [
+      {
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "count": 3,
+        "fetched_at": "2026-12-30T12:00:05Z",
+        "flights": [
+          {
+            "flight_id": "0b8cc273-d97d-4223-afac-907d09d8ca8b",
+            "registration": "A7-APA",
+            "callsign": "QTR101",
+            "origin_icao": "OTHH",
+            "destination_icao": "EGLL",
+            "actual_departure_utc": "2026-12-30T06:42:00Z",
+            "actual_arrival_utc": "2026-12-30T11:51:00Z",
+            "status": "Completed",
+            "flight_time_minutes": 309,
+            "crew": [
+              { "user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468", "username": "Ayush" }
+            ],
+            "pilot_flight_times": [
+              {
+                "user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+                "username": "Ayush",
+                "flight_time_seconds": 18540,
+                "start_seconds": 0,
+                "end_seconds": 18540
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "missing_aircraft": [
+      {
+        "aircraft_id": "b8f047e1-8408-4122-83b3-8cbfa094dbe1",
+        "registration": "A7-APC",
+        "reason": "rate_limited"
+      }
+    ]
+  },
+  "meta": {
+    "timestamp": "2026-12-30T12:00:07Z",
+    "request_id": "req_01hxyz127"
+  }
+}
+```
+- **Field notes:**
+  - `aircraft` holds every roster aircraft whose log was read completely for the window, in roster order — **including aircraft with zero flights in the window** (`count: 0`, empty `flights`), so "no flights" is distinguishable from "not read". Each entry's `flights` uses the same per-flight fields as the per-aircraft endpoint.
+  - `missing_aircraft` lists, in roster order, the aircraft that could not be read, with `reason`:
+    - `rate_limited` — the admin pool was rate-limited before this aircraft was read (remaining aircraft were not attempted);
+    - `upstream_error` — Infinite Flight failed for this aircraft;
+    - `page_limit` — more than 10 pages of flights newer than `since`; narrow the window.
+  - `complete` is `true` only when `missing_aircraft` is empty.
+  - `fetched_at` per aircraft is when that aircraft's oldest used page was fetched; `oldest_fetched_at` is the oldest of them across the whole response (`null` when no aircraft could be read). Callers expire derived results when `oldest_fetched_at` falls outside their freshness window, and never keep them longer than the caller's own policy for Infinite Flight data.
+  - `meta.cached` is not meaningful for this endpoint (many pages are combined); use `oldest_fetched_at` instead.
+- **Error Responses:** `401 Unauthorized`; `422 Unprocessable Content` (missing or invalid `since`); `502 Bad Gateway` or `503 Service Unavailable` when the roster itself cannot be read. Per-aircraft failures never fail the response — they land in `missing_aircraft`.
+
 ---
 
 ### 3.3. Flights & Routes

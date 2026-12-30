@@ -85,6 +85,8 @@ Infinite Flight v3 returns a `429` status when throttled. The response body cont
   - `GET /live/organizations/{organization_id}/members` (`list_organization_members`, scope `live:members.read`)
   - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`, scope `live:aircraft.read`)
   - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`, scope `live:schedules.read`, paginated `Page` of `Schedule`, auto-paginates when `page` is omitted)
+  - `GET /live/aircraft/{aircraft_id}/flights` (`get_aircraft_flights`, scope `live:aircraft.read`, paginated `Page` of `AircraftFlight`; returns the page dict `{items, page, pageSize, totalCount, totalPages}`)
+- **Flight Log Data Rules (GATE-12):** Infinite Flight's [usage and data rules](https://infiniteflight.com/guide/developer-reference/api-rules/usage-and-data-rules) forbid storing or accumulating flight history. Flight log responses live only in the in-memory `AsyncTTLCache` (latest response per `(aircraft, page, pageSize)` key, single-flighted across callers) with TTL `CACHE_TTL_FLIGHT_LOG` clamped to **300–3600 seconds**, and are never written to a database, file, or log, and never fetched by a background task.
 - **Public Data Endpoints (User Token or Server-to-Server, No Scope Required):**
   - `GET /sessions` (`get_sessions`)
   - `GET /sessions/{session_id}/flights` (`get_flights`)
@@ -108,6 +110,12 @@ Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.
 - **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
   - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
   - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 5 Takeoff, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
+- **`AircraftFlight` (`GET /live/aircraft/{aircraftId}/flights`):**
+  - Returns a `Page` (`result.items`, `page`, `pageSize`, `totalCount`, `totalPages`) of the aircraft's flight log, newest first — the same log the app shows for the aircraft.
+  - `id` (uuid): flight log entry ID (the Live flight ID for most flights); `aircraftId` (persistent org aircraft ID); `organizationId`; `callsign` (the registration flown at the time of the flight); `originIcao` / `destinationIcao` (nullable; destination is the nearest airport at the last update); `actualDepartureUtc` / `actualArrivalUtc` (nullable UTC ISO 8601; arrival is null while the flight is active); `status` (`AircraftFlightStatus`: `0 Active, 1 Completed, 2 Cancelled` — also used when the aircraft crashed); `flightTimeMinutes` (double); `airframeTimeMinutes` (double, total airframe time at the last update).
+  - `crew` (`AircraftFlightCrewMember[]` with `userId`, `username`): each pilot who flew the leg, in the order they joined.
+  - `pilotFlightTimes` (`PilotFlightTime[]` with `userId`, `username`, `flightTimeSeconds`, `startSeconds`, `endSeconds` nullable): one entry per period a pilot was in control, in time order. A pilot who flies, leaves, and returns has several entries; sum `flightTimeSeconds` per `userId` for the pilot's total on the leg.
+  - *Caching & data rules:* on demand only; cached in memory per `(aircraft, page, pageSize)` with TTL clamped to 300–3600 seconds; never stored, accumulated, or logged (see "Flight Log Data Rules" above).
 - **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
   - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
 
