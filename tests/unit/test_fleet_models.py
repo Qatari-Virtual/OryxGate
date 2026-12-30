@@ -329,3 +329,18 @@ class TestLiveAircraftStateAndSnapshot:
     def test_snapshot_negative_counts_raise(self) -> None:
         with pytest.raises(ValidationError):
             LiveFleetSnapshot(total_aircraft=-1)
+
+
+@pytest.mark.parametrize("missing", ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00", "", None])
+def test_schedule_times_that_mean_no_time_are_null(missing: str | None) -> None:
+    """A timeless leg must not look like one that already departed."""
+    names = (
+        "scheduled_departure_utc",
+        "scheduled_arrival_utc",
+        "actual_departure_utc",
+        "actual_arrival_utc",
+    )
+    schedule = ScheduleMetadata.model_validate(
+        {"callsign": "QTR1", **dict.fromkeys(names, missing)}
+    )
+    assert [getattr(schedule, name) for name in names] == [None] * 4

@@ -343,10 +343,12 @@ Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:sched
   "schedule_id": "7df12345-0000-0000-0000-000000000001",
   "callsign": "QTR101",
   "origin_icao": "OTHH",
-  "destination_icao": "EGLL"
+  "destination_icao": "EGLL",
+  "flight_type": 1,
+  "briefing": null
 }
 ```
-  *(Note: `schedule_id`, `callsign`, `origin_icao`, and `destination_icao` are optional when claiming an existing open schedule or creating an ad-hoc assignment.)*
+  *(Note: `schedule_id`, `callsign`, `origin_icao`, and `destination_icao` are optional when claiming an existing open schedule or creating an ad-hoc assignment. `flight_type` (integer, default `1`, Infinite Flight `PersistentFlightType` — the VA uses `1` passenger and `3` cargo) and `briefing` (string, optional, up to 4000 characters) are optional, backward-compatible additions forwarded to Infinite Flight when an ad-hoc schedule is created; existing callers are unaffected.)*
 - **Response (200 OK):**
 ```json
 {
@@ -389,7 +391,159 @@ Moves open schedules directly below the assigned block, so they can be claimed n
 }
 ```
 - **Error Responses:** `404` unknown aircraft, or a schedule that is not on it; `409` a requested schedule has crew; `422` empty or repeated IDs; `502` Infinite Flight rejected a move or the order did not verify (the message says how many may have moved).
-- Reorders of one aircraft run one at a time.
+- Reorders of one aircraft run one at a time. Claim, takeover, schedule create, schedule update and schedule delete take the same per-aircraft lock; update and delete re-read the leg inside it, so a leg claimed in between is refused instead of changed.
+
+#### `POST /api/v1/fleet/aircraft/{registration_or_id}/schedules`
+Creates one or more schedules on an aircraft (`live:schedules.write` via the rotating admin token pool), decoupled from `claim`. Used by OryxOps cargo dispatch at Depart time and by the staff schedule planner.
+- **Auth Required:** Yes (`write` scope)
+- **Path Parameters:**
+  - `registration_or_id`: Registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
+- **Request Body (single leg, flat form):**
+```json
+{
+  "callsign": "QTR8102",
+  "origin_icao": "OTHH",
+  "destination_icao": "EBLG",
+  "flight_type": 3,
+  "is_timeless": true,
+  "briefing": "QRV CARGO DISPATCH\nMANIFEST #12\n...",
+  "crew": [
+    { "pilot_if_user_id": "<captain-if-uuid>", "role": 0 },
+    { "pilot_if_user_id": "<fo-if-uuid>", "role": 1 }
+  ],
+  "move_to_top": true
+}
+```
+- **Request Body (several legs, for the planner):** replace the flat fields with an ordered `legs` array of the same objects; `legs` and the flat fields are mutually exclusive (`422` when both or neither are supplied). Every field of a leg is optional except `callsign`, `origin_icao`, and `destination_icao`.
+- **Leg fields:**
+  - `callsign` (string, 1-32 characters), `origin_icao` / `destination_icao` (string, 1-8 alphanumeric characters).
+  - `flight_type` (integer, default `1`): Infinite Flight `PersistentFlightType`; the VA uses `1` (passenger/commercial) and `3` (cargo).
+  - `is_timeless` (boolean, default `true`): with `false`, `scheduled_departure_utc` and `scheduled_arrival_utc` are both required and arrival must be strictly after departure; a leg that stays timeless must not carry them (`422` otherwise).
+  - `briefing` (string, optional, up to 4000 characters).
+  - `crew` (optional, at most 3 entries, no repeated pilots): `{ "pilot_if_user_id": "<uuid>", "role": 0|1 }` where `0` = Captain and `1` = First Officer. With no `crew` the leg is left open for pilots to claim.
+  - `move_to_top` (boolean, default `false`): with `true` the new leg is moved directly below the aircraft's assigned block (see the reorder endpoint) so it is flown next; with `false` it stays at the end of the queue (Infinite Flight appends new schedules at the end).
+- **Behaviour (one batch under the per-aircraft lock):**
+  1. Creates every leg in request order on Infinite Flight (`POST /live/aircraft/{aircraftId}/schedules`), stopping at the first create failure; earlier legs are kept.
+  2. When any leg has `move_to_top: true`, a single reorder call moves those legs, in request order, directly below the aircraft's assigned block (see the reorder endpoint), so several of them keep their order. This happens before crew assignment, because the reorder refuses crewed legs.
+  3. Assigns each leg's `crew` entries with their explicit `role`, in request order.
+  4. **Rollback safety:** a leg that was created but could not be completed (its reorder or crew assignment failed, or an earlier leg's failure stopped the batch before it) is deleted again (`DELETE /live/schedules/{scheduleId}`), so no orphan schedule remains. Legs that reached their requested state are kept. If the rollback delete itself is refused, the orphan is logged. In the flat form the error is raised as-is; in the `legs` form the failed legs are reported with `status: "failed"` (the leg whose step failed carries the error, later rolled-back legs say `Rolled back: an earlier leg failed.`).
+  5. Drops the `upstream:v3:schedules` and `fleet:live:snapshot` caches.
+- **Times:** a leg that stays timeless must not carry `scheduled_departure_utc` / `scheduled_arrival_utc` (`422`), and a timed leg (`is_timeless: false`) requires both, with arrival strictly after departure.
+- **Retries can duplicate legs:** the gateway does not blindly retry create calls, but if the reply is lost after Infinite Flight created a leg (timeout), the leg exists without the gateway knowing. Retrying the same request then creates a second leg. Callers that retry after a timeout should read the aircraft's schedules first and delete any unwanted duplicate via `DELETE /api/v1/fleet/schedules/{schedule_id}`.
+- **Response (200 OK, flat form):**
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "schedule_id": "7df12345-0000-0000-0000-000000000042",
+    "flight_type": 3,
+    "is_timeless": true,
+    "scheduled_departure_utc": null,
+    "scheduled_arrival_utc": null,
+    "crew": [
+      { "pilot_if_user_id": "<captain-if-uuid>", "role": 0 },
+      { "pilot_if_user_id": "<fo-if-uuid>", "role": 1 }
+    ],
+    "moved": true
+  }
+}
+```
+  - `moved` is `false` when `move_to_top` was not requested or the leg was already in place (e.g. the aircraft had an empty queue).
+- **Response (200 OK, `legs` form):** `data` is `{ aircraft_id, registration, created_count, failed_count, legs: [...] }` with one entry per processed leg, in order:
+```json
+{
+  "success": true,
+  "data": {
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "registration": "A7-APA",
+    "created_count": 2,
+    "failed_count": 1,
+    "legs": [
+      {
+        "index": 0,
+        "status": "created",
+        "schedule_id": "7df12345-0000-0000-0000-000000000042",
+        "callsign": "QTR8102",
+        "flight_type": 1,
+        "is_timeless": true,
+        "scheduled_departure_utc": null,
+        "scheduled_arrival_utc": null,
+        "crew": [],
+        "moved": false,
+        "detail": null
+      },
+      {
+        "index": 1,
+        "status": "failed",
+        "schedule_id": null,
+        "callsign": "QTR8103",
+        "flight_type": 1,
+        "is_timeless": true,
+        "scheduled_departure_utc": null,
+        "scheduled_arrival_utc": null,
+        "crew": [],
+        "moved": false,
+        "detail": "Infinite Flight v3 client error (HTTP 400)"
+      }
+    ]
+  }
+}
+```
+  - Legs after a failed creation are not attempted and not reported. Earlier created legs are kept and completed. Legs rolled back by a later failure are reported as `failed` with `schedule_id: null`.
+- **Error Responses:** `401` unauthenticated, `403` missing `write` scope, `404` unknown aircraft, `422` validation (missing callsign/airports, both or neither body form, timed leg without both times, arrival not after departure, more than 3 crew, invalid role, repeated pilots), `502` Infinite Flight rejected a step (after rollback). In the flat form a reorder refusal surfaces as its documented `404`/`409`/`502`.
+- **Infinite Flight limits (from the v3 reference):** up to 3 crew per schedule; callsign 1-32 characters; ICAO 1-8 alphanumeric (stored uppercase); briefing up to 4000 characters. **No queue-length limit per aircraft is documented** in the Live API v3 reference (verified 2026-12-30); the organization schedules feed is paginated at up to 100 per page.
+
+#### `PUT /api/v1/fleet/schedules/{schedule_id}`
+Changes the times, callsign or airports of an open leg (Infinite Flight `PUT /live/schedules/{scheduleId}`, same body as create).
+- **Auth Required:** Yes (`write` scope)
+- **Path Parameters:**
+  - `schedule_id`: Schedule UUID.
+- **Request Body:** same shape as a create leg without `crew` and `move_to_top`; `callsign`, `origin_icao`, and `destination_icao` are required. `flight_type`, `is_timeless`, and `briefing` keep the leg's current values when omitted. Times are validated against the **merged** values: a leg that stays timeless must not carry times (`422`), and a timed leg needs both times — the one missing from the request is inherited from the leg — with arrival strictly after departure (`422` otherwise):
+```json
+{
+  "callsign": "QTR8102",
+  "origin_icao": "OTHH",
+  "destination_icao": "EBLG",
+  "flight_type": 3,
+  "is_timeless": false,
+  "scheduled_departure_utc": "2026-12-31T18:30:00Z",
+  "scheduled_arrival_utc": "2026-12-31T23:45:00Z",
+  "briefing": "Updated dispatch briefing."
+}
+```
+- **Behaviour:**
+  1. Reads the organization's open schedules from Infinite Flight (not the cache) to find the leg's aircraft, then takes that aircraft's lock — the same one claim, takeover, reorder and create use — and re-reads the leg inside it, so a leg claimed in between is refused instead of overwritten. Unknown, cancelled or arrived schedule IDs are `404`.
+  2. Refuses (`409`) legs that have crew assigned or are in flight (`InFlight`, `Diverted`, `TaxiingToRunway`, `TaxiingToParking`), like delete; crew changes go through claim/takeover/release instead.
+  3. Sends `PUT /live/schedules/{scheduleId}` with the leg's stored `flightPlan` (parsed from the JSON string on the read) included again, so Infinite Flight does not wipe the plan on an update that does not mention it, and drops the `upstream:v3:schedules` and `fleet:live:snapshot` caches.
+  4. Sending `is_timeless: true` converts a timed leg to timeless; `is_timeless: false` with both times (or one inherited) converts it back.
+- **Response (200 OK):** `data` is `{ schedule_id, aircraft_id, callsign, origin_icao, destination_icao, flight_type, is_timeless, scheduled_departure_utc, scheduled_arrival_utc, status }`, with `null` times for timeless legs.
+- **Error Responses:** `401`, `403` missing `write` scope, `404` unknown schedule, `409` crewed or in-flight leg, `422` validation (including times on a leg that stays timeless), `502` upstream refusal.
+
+#### `DELETE /api/v1/fleet/schedules/{schedule_id}`
+Deletes a schedule from Infinite Flight (`DELETE /live/schedules/{scheduleId}`). Lets OryxOps roll back an IF schedule when a local database commit fails after creation, or clean up an aborted pre-takeoff schedule.
+- **Auth Required:** Yes (`write` scope); `force=true` additionally requires the `admin` scope
+- **Path Parameters:**
+  - `schedule_id`: Schedule UUID.
+- **Query Parameters:**
+  - `force` (boolean, optional, default `false`): when `true`, delete even a crewed or in-flight leg. Requires `admin` scope; a `write`-only caller passing `force=true` gets `403`.
+- **Behaviour:**
+  1. Reads the organization's open schedules from Infinite Flight (not the cache) to find the leg's aircraft, then takes that aircraft's lock — the same one claim, takeover, reorder and create use — and re-reads the leg inside it, so a leg claimed in between is refused instead of deleted. Unknown IDs are `404`.
+  2. Refuses (`409`) to delete a leg that has crew assigned or is in flight (`InFlight`, `Diverted`, `TaxiingToRunway`, `TaxiingToParking`) unless `force=true`. The rollback inside schedule creation is not affected (it does not go through this endpoint).
+  3. Deletes the schedule, then drops the `upstream:v3:schedules` and `fleet:live:snapshot` caches.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "schedule_id": "7df12345-0000-0000-0000-000000000042",
+    "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+    "deleted": true
+  }
+}
+```
+- **Error Responses:** `401`, `403` missing scope (or `force` without `admin`), `404` unknown schedule, `409` crewed or in-flight leg without `force`, `502` upstream refusal.
 
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/release`
 Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
@@ -436,7 +590,7 @@ Drops the cached live data (fleet snapshot, schedules, live flights, positions, 
 - Shared by all callers and limited to once every 30 seconds; inside that window `refreshed` is `false` and nothing is dropped.
 
 #### `GET /api/v1/fleet/schedules`
-Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, `crew`, `sequence`, and schedule timestamps (`is_timeless`, `scheduled_departure_utc`, `actual_departure_utc`, `actual_arrival_utc`, `updated_at`), sorted by `(aircraft_id, sequence)`.
+Returns all organization schedules from the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL), enriched with resolved airframe `registration`, `status`, `is_assigned`, `crew`, `sequence`, and schedule timestamps (`is_timeless`, `scheduled_departure_utc`, `scheduled_arrival_utc`, `actual_departure_utc`, `actual_arrival_utc`, `updated_at`), sorted by `(aircraft_id, sequence)`.
 - **Auth Required:** Yes (`read` scope)
 - **Query Parameters:**
   - `registration_or_id` (string, optional): Filter schedules to a specific aircraft registration (e.g. `A7-APA` or `A7APA`) or aircraft UUID.
@@ -462,6 +616,7 @@ Returns all organization schedules from the cached IF v3 schedules feed (`upstre
         "sequence": 1,
         "is_timeless": true,
         "scheduled_departure_utc": null,
+        "scheduled_arrival_utc": null,
         "actual_departure_utc": null,
         "actual_arrival_utc": null,
         "updated_at": "2026-12-09T11:55:00Z"
@@ -481,6 +636,9 @@ Returns all organization schedules from the cached IF v3 schedules feed (`upstre
             "username": "Ayush"
           }
         ],
+        "is_timeless": false,
+        "scheduled_departure_utc": "2026-12-31T18:30:00Z",
+        "scheduled_arrival_utc": "2026-12-31T23:45:00Z",
         "sequence": 2
       }
     ]
@@ -493,6 +651,7 @@ Returns all organization schedules from the cached IF v3 schedules feed (`upstre
   }
 }
 ```
+  - `is_timeless` / `scheduled_departure_utc` / `scheduled_arrival_utc` pass the Infinite Flight values through. Infinite Flight reports `0001-01-01T00:00:00Z` for the times of a timeless leg; those are returned as `null`. When the upstream record carries no `isTimeless`, the gateway reports `is_timeless: true` when both times are absent.
 
 #### `GET /api/v1/fleet/aircraft/{registration_or_id}/schedules`
 Returns all schedules for a single organization aircraft, backed by the cached IF v3 schedules feed (`upstream:v3:schedules`, 60s TTL) and roster (`upstream:v3:roster`, 300s TTL).
@@ -502,7 +661,7 @@ Returns all schedules for a single organization aircraft, backed by the cached I
 - **Query Parameters:**
   - `unassigned_only` (boolean, optional, default `false`): When `true`, return only unassigned schedules (`is_assigned == false`).
   - `include_inactive` (boolean, optional, default `false`): When `true`, include inactive schedules (`Cancelled`, `Arrived`, `Completed`).
-- **Response (200 OK):** Same envelope as `GET /api/v1/fleet/schedules`.
+- **Response (200 OK):** Same envelope as `GET /api/v1/fleet/schedules`, including `is_timeless` and the scheduled times (`null` for timeless legs).
 - **Error Responses:** `404 AIRCRAFT_NOT_FOUND` if `registration_or_id` does not match any aircraft in the organization roster.
 
 #### `GET /api/v1/fleet/aircraft/{registration_or_id}/flights`
@@ -722,12 +881,29 @@ Returns recent and active flights for an Infinite Flight user UUID (combining ca
         "created_at": "2026-11-28T15:10:00Z",
         "is_active": true,
         "has_taken_off": true,
-        "takeoff_at": "2026-11-28T15:24:30Z"
+        "takeoff_at": "2026-11-28T15:24:30Z",
+        "fuel_used_kg": 486.2,
+        "landing_stats": [
+          {
+            "timestamp": "2026-11-28T18:05:12Z",
+            "max_g_force": 1.18,
+            "ground_speed_mps": 61.7,
+            "indicated_airspeed_kts": 119.5,
+            "latitude": -35.811,
+            "longitude": 148.645,
+            "centerline_distance_m": 3.4,
+            "vertical_speed_mps": -3.0,
+            "distance_from_1kft_marker_m": 120.5,
+            "ground_roll_distance_m": 920.3,
+            "time_since_last_landing_s": 3600.0
+          }
+        ]
       }
     ]
   }
 }
 ```
+  - `fuel_used_kg` and `landing_stats[]` pass the Infinite Flight v3 `/users/{userId}/flights` values through (added upstream 2026-06-01): `fuel_used_kg` is `null` for legacy flights, `landing_stats` is `[]` when unavailable. `vertical_speed_mps` is metres per second; callers convert to feet per minute via `× 196.850394` on display. Served from the 30s `upstream:v3:user_flights:{if_user_id}` cache; raw IF telemetry is never persisted to the database.
 
 #### `POST /api/v1/pilots/identify`
 Identifies and links a pilot record using Infinite Flight Community username, `if_user_id`, or `discord_id`.
