@@ -337,7 +337,11 @@ async def collect_fleet_flights(
     async def _read_one(
         aircraft_id: str,
         registration: str | None,
-    ) -> FleetAircraftFlights | MissingAircraftInfo:
+    ) -> (
+            FleetAircraftFlights
+            | MissingAircraftInfo
+            | tuple[FleetAircraftFlights, MissingAircraftInfo]
+        ):
         if abort.is_set():
             return MissingAircraftInfo(
                 aircraft_id=aircraft_id, registration=registration, reason="rate_limited"
@@ -376,17 +380,19 @@ async def collect_fleet_flights(
                     aircraft_id=aircraft_id, registration=registration, reason="upstream_error"
                 )
 
-            if read.page_limit_reached:
-                return MissingAircraftInfo(
-                    aircraft_id=aircraft_id, registration=registration, reason="page_limit"
-                )
-            return FleetAircraftFlights(
+            entry = FleetAircraftFlights(
                 aircraft_id=aircraft_id,
                 registration=registration,
                 count=len(read.flights),
                 fetched_at=read.fetched_at,
                 flights=read.flights,
             )
+            if read.page_limit_reached:
+                # Keep what was read; the aircraft is also reported as incomplete.
+                return entry, MissingAircraftInfo(
+                    aircraft_id=aircraft_id, registration=registration, reason="page_limit"
+                )
+            return entry
 
     outcomes = await asyncio.gather(
         *(_read_one(aircraft_id, registration) for aircraft_id, registration in entries),
@@ -414,7 +420,10 @@ async def collect_fleet_flights(
                 )
             )
             continue
-        if isinstance(outcome, MissingAircraftInfo):
+        if isinstance(outcome, tuple):
+            aircraft.append(outcome[0])
+            missing.append(outcome[1])
+        elif isinstance(outcome, MissingAircraftInfo):
             missing.append(outcome)
         else:
             aircraft.append(outcome)

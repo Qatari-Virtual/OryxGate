@@ -489,7 +489,9 @@ class TestCollectFleetFlights:
         )
 
         assert [(m.aircraft_id, m.reason) for m in collection.missing] == [("ac-2", "page_limit")]
-        assert [a.aircraft_id for a in collection.aircraft] == ["ac-1", "ac-3"]
+        partial = next(a for a in collection.aircraft if a.aircraft_id == "ac-2")
+        assert partial.count == len(partial.flights) > 0
+        assert [a.aircraft_id for a in collection.aircraft] == ["ac-1", "ac-2", "ac-3"]
 
     async def test_concurrent_sweeps_both_return_complete_results(self) -> None:
         pages = {

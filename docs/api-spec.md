@@ -626,11 +626,11 @@ Returns the flights of the whole organization fleet that departed at or after `s
 }
 ```
 - **Field notes:**
-  - `aircraft` holds every roster aircraft whose log was read completely for the window, in roster order — **including aircraft with zero flights in the window** (`count: 0`, empty `flights`), so "no flights" is distinguishable from "not read". Each entry's `flights` uses the same per-flight fields as the per-aircraft endpoint.
+  - `aircraft` holds every roster aircraft whose log was read for the window, in roster order — **including aircraft with zero flights in the window** (`count: 0`, empty `flights`), so "no flights" is distinguishable from "not read". Each entry's `flights` uses the same per-flight fields as the per-aircraft endpoint.
   - `missing_aircraft` lists, in roster order, the aircraft that could not be read, with `reason`:
     - `rate_limited` — the admin pool was rate-limited before this aircraft was read (remaining aircraft were not attempted);
     - `upstream_error` — Infinite Flight failed for this aircraft;
-    - `page_limit` — more than 10 pages of flights newer than `since`; narrow the window.
+    - `page_limit` — more than 10 pages of flights newer than `since`; narrow the window. This aircraft also appears in `aircraft` with the newest flights that were read (partial).
   - `complete` is `true` only when `missing_aircraft` is empty.
   - `fetched_at` per aircraft is when that aircraft's oldest used page was fetched; `oldest_fetched_at` is the oldest of them across the whole response (`null` when no aircraft could be read). Callers expire derived results when `oldest_fetched_at` falls outside their freshness window, and never keep them longer than the caller's own policy for Infinite Flight data.
   - `meta.cached` is not meaningful for this endpoint (many pages are combined); use `oldest_fetched_at` instead.
