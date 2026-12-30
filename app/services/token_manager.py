@@ -61,6 +61,7 @@ class TokenManager:
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = 15.0,
         cooldowns: dict[int, float] | None = None,
+        rotation: dict[str, int] | None = None,
     ) -> None:
         self._token_model = token_model
         self._client_id = client_id
@@ -71,7 +72,8 @@ class TokenManager:
         self._request_timeout = request_timeout
         self._locks: dict[int, asyncio.Lock] = {}
         self._rotation_lock = asyncio.Lock()
-        self._rotation_cursor: int | None = None
+        # Pass the same dict to short-lived managers so that they take turns over the pool.
+        self._rotation: dict[str, int] = rotation if rotation is not None else {}
         self._cooldowns: dict[int, float] = cooldowns if cooldowns is not None else {}
         self._last_valid_pilot_ids: list[int] = []
 
@@ -161,7 +163,7 @@ class TokenManager:
                     )
                     continue
 
-                self._rotation_cursor = candidate.pilot_id
+                self._rotation["cursor"] = candidate.pilot_id
                 return TokenLease(pilot_id=candidate.pilot_id, access_token=access_token)
 
             raise IFLiveAuthError(
@@ -173,10 +175,11 @@ class TokenManager:
 
     def _order_from_cursor(self, candidates: list[OAuthTokenRecord]) -> list[OAuthTokenRecord]:
         """Order sorted candidates starting immediately after the last-used pilot_id."""
-        if self._rotation_cursor is None:
+        cursor = self._rotation.get("cursor")
+        if cursor is None:
             return candidates
         for idx, record in enumerate(candidates):
-            if record.pilot_id > self._rotation_cursor:
+            if record.pilot_id > cursor:
                 return candidates[idx:] + candidates[:idx]
         return candidates
 

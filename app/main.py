@@ -24,6 +24,7 @@ from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
 from app.identity.main import create_identity_app
 from app.services import request_history
+from app.services.aircraft_flights import FLIGHT_LOG_CACHE_PREFIX, FLIGHT_LOG_PRUNE_SECONDS
 from app.upstream.database import DatabaseManager, get_db_manager
 
 logger = logging.getLogger("oryxgate.http")
@@ -92,6 +93,15 @@ async def save_request_history(app: FastAPI) -> None:
         await request_history.flush(history_db(app))
 
 
+async def prune_flight_log_cache(app: FastAPI) -> None:
+    """Drop expired flight log pages: Infinite Flight data may not be kept."""
+    while True:
+        await asyncio.sleep(FLIGHT_LOG_PRUNE_SECONDS)
+        cache = getattr(app.state, "cache", None)
+        if cache is not None:
+            cache.prune_expired(FLIGHT_LOG_CACHE_PREFIX)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan manager for startup and shutdown hooks."""
@@ -102,12 +112,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if not isinstance(getattr(app.state, "db", None), DatabaseManager):
         app.state.db = DatabaseManager(settings)
     saver = asyncio.create_task(save_request_history(app))
+    pruner = asyncio.create_task(prune_flight_log_cache(app))
     monitor_worker = build_monitor_worker(app, settings) if settings.monitor_enabled else None
     if monitor_worker is not None:
         monitor_worker.start()
     yield
     if monitor_worker is not None:
         await monitor_worker.stop()
+    pruner.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await pruner
     saver.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await saver

@@ -13,17 +13,18 @@ from app.api.v1.fleet import (
     build_organization_schedule_items,
     get_app_cache,
     get_app_db,
-    get_fleet_aircraft_flights_provider,
     get_fleet_claim_provider,
     get_fleet_clock,
     get_fleet_fetcher,
     get_fleet_schedules_provider,
     wrap_tracked_fetcher,
 )
+from app.api.v1.fleet_flights import get_aircraft_flights_provider
 from app.api.v1.pilots import get_pilot_provider
 from app.config import Settings
 from app.models.fleet import LiveFleetSnapshot, OrganizationScheduleItem
 from app.repositories.monitors import AircraftAlertsRepository, MonitorsRepository
+from app.services.aircraft_flights import FLIGHT_LOG_CACHE_PREFIX, normalize_flight_page
 from app.services.monitor_worker import MonitorWorker
 
 SCHEDULES_CACHE_KEY = "upstream:v3:schedules"
@@ -42,7 +43,7 @@ class GatewayMonitorSource:
         fetcher = get_fleet_fetcher(request, settings, self._cache, db)
         self._fetch_fleet = wrap_tracked_fetcher(request, fetcher)
         self._schedules = get_fleet_schedules_provider(request, settings, db)
-        self._flights = get_fleet_aircraft_flights_provider(request, settings, db)
+        self._flights = get_aircraft_flights_provider(request, settings)
         self._claims = get_fleet_claim_provider(request, settings, self._cache, fetcher, db)
         self._pilots = get_pilot_provider(request, settings)
 
@@ -66,13 +67,15 @@ class GatewayMonitorSource:
         return next((item for item in items if item.id == schedule_id), None)
 
     async def aircraft_flights(self, aircraft_id: str) -> list[dict[str, Any]]:
+        # Its own entry, because a release needs a fresher log than the endpoints serve.
         lookup = await self._cache.get_or_fetch(
-            f"upstream:v3:aircraft_flights:{aircraft_id}:default:default",
-            lambda: self._flights.list_aircraft_flights(aircraft_id),
+            f"{FLIGHT_LOG_CACHE_PREFIX}{aircraft_id}:monitor",
+            lambda: self._flights.get_aircraft_flights(aircraft_id, page=1, page_size=100),
             ttl=60.0,
             allow_stale_on_error=False,
         )
-        return lookup.value
+        items: list[dict[str, Any]] = normalize_flight_page(lookup.value)["items"]
+        return items
 
     async def pilot_flights(self, user_id: str) -> list[dict[str, Any]]:
         return await self._pilots.get_user_flights(user_id)

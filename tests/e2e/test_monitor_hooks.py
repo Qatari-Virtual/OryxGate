@@ -236,6 +236,9 @@ def source(
     monkeypatch.setattr(TokenManager, "get_next_token", lease)
     test_app.state.db = MonitorStore().manager
     monkeypatch.setattr("app.api.v1.pilots.DatabaseManager", lambda _: MonitorStore().manager)
+    monkeypatch.setattr(
+        "app.api.v1.fleet_flights.DatabaseManager", lambda _: MonitorStore().manager
+    )
     return GatewayMonitorSource(test_app, test_settings)
 
 
