@@ -27,6 +27,7 @@ from app.services.aircraft_flights import (
     DEFAULT_MAX_PAGES_PER_AIRCRAFT,
     FLEET_FLIGHTS_MAX_CONCURRENCY,
     FLEET_FLIGHTS_PAGE_SIZE,
+    FLIGHT_LOG_CACHE_PREFIX,
     FlightPageFetcher,
     clamp_flight_log_ttl,
     collect_fleet_flights,
@@ -181,7 +182,7 @@ def _resolve_roster_aircraft(
 
 
 def _flight_log_cache_key(aircraft_id: str, page: int, page_size: int) -> str:
-    return f"fleet:flights:log:{aircraft_id}:p{page}:s{page_size}"
+    return f"{FLIGHT_LOG_CACHE_PREFIX}{aircraft_id}:p{page}:s{page_size}"
 
 
 def _make_page_fetcher(
@@ -198,6 +199,8 @@ def _make_page_fetcher(
             _flight_log_cache_key(aircraft_id, page, page_size),
             lambda: provider.get_aircraft_flights(aircraft_id, page=page, page_size=page_size),
             ttl=ttl,
+            # A stale page could be older than the data rules allow.
+            allow_stale_on_error=False,
         )
 
     return _fetch_page

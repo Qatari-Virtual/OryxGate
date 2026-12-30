@@ -241,11 +241,13 @@ class AsyncTTLCache:
             self._entries.pop(key, None)
         return len(matching_keys)
 
-    def prune_expired(self) -> int:
-        """Remove all expired entries from the cache. Returns count removed."""
+    def prune_expired(self, prefix: str = "") -> int:
+        """Remove expired entries whose key starts with prefix. Returns count removed."""
         now = self._clock()
         expired_keys = [
-            key for key, entry in self._entries.items() if now >= entry.expires_at
+            key
+            for key, entry in self._entries.items()
+            if key.startswith(prefix) and now >= entry.expires_at
         ]
         for key in expired_keys:
             self._entries.pop(key, None)

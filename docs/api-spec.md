@@ -504,7 +504,7 @@ Returns one aircraft's Infinite Flight flight log — completed and active legs,
 - **Query Parameters:**
   - `page` (integer, optional, default `1`): One-based page number of the log.
   - `page_size` (integer, optional, default `25`): Flights per page, `1`–`100`.
-- **Data rules (Infinite Flight usage and data rules):** the flight log is Infinite Flight data. OryxGate fetches it only when asked and keeps only the **latest upstream response per (aircraft, page, page size) in memory** — for at least **5 minutes** and at most **1 hour** (`CACHE_TTL_FLIGHT_LOG`, default 300, clamped to 300–3600 seconds). Within that window every caller is served from that shared cache. Nothing from the log is written to a database, file, or log, and there is no background warming or backfill.
+- **Data rules (Infinite Flight usage and data rules):** the flight log is Infinite Flight data. OryxGate fetches it only when asked and keeps only the **latest upstream response per (aircraft, page, page size) in memory** — for at least **5 minutes** and at most **1 hour** (`CACHE_TTL_FLIGHT_LOG`, default 300, clamped to 300–3540 seconds). Within that window every caller is served from that shared cache. Expired pages are removed from memory every 30 seconds and are never served as a stale fallback. Nothing from the log is written to a database, file, or log, and there is no background warming or backfill.
 - **Response (200 OK):**
 ```json
 {

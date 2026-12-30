@@ -97,8 +97,8 @@ class TestFlightLogTtlClamp:
         assert clamp_flight_log_ttl(-5) == 300.0
 
     def test_ttl_ceiling_is_one_hour(self) -> None:
-        assert clamp_flight_log_ttl(999_999) == FLIGHT_LOG_TTL_MAX_SECONDS == 3600.0
-        assert clamp_flight_log_ttl(7200) == 3600.0
+        assert clamp_flight_log_ttl(999_999) == FLIGHT_LOG_TTL_MAX_SECONDS == 3540.0
+        assert clamp_flight_log_ttl(7200) == 3540.0
 
     def test_ttl_inside_the_window_is_untouched(self) -> None:
         assert clamp_flight_log_ttl(450) == 450.0

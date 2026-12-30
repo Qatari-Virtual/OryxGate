@@ -46,7 +46,10 @@ __all__ = [
 # IF data rules: a cache entry for flight log data must live at least 5 minutes
 # (the minimum interval for historical endpoints) and be discarded after 1 hour.
 FLIGHT_LOG_TTL_MIN_SECONDS = 300.0
-FLIGHT_LOG_TTL_MAX_SECONDS = 3600.0
+# Below one hour, so an entry plus one prune interval never outlives the hour.
+FLIGHT_LOG_TTL_MAX_SECONDS = 3540.0
+FLIGHT_LOG_PRUNE_SECONDS = 30.0
+FLIGHT_LOG_CACHE_PREFIX = "fleet:flights:log:"
 
 # The upstream endpoint serves at most 100 flights per request.
 FLEET_FLIGHTS_PAGE_SIZE = 100

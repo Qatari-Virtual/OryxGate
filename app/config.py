@@ -183,7 +183,7 @@ class Settings(BaseSettings):
         default=300,
         description=(
             "Cache TTL for IF v3 per-aircraft flight log pages, clamped to the "
-            "Infinite Flight data-rule window of 300-3600 seconds."
+            "Infinite Flight data-rule window of 300-3540 seconds."
         ),
     )
 
