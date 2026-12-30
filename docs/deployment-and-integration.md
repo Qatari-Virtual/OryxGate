@@ -113,8 +113,8 @@ All internal and external services consuming Infinite Flight / VA fleet state **
    - Standard consumers (bots, radar backends, dashboards) must only use tokens from `GATEWAY_API_TOKENS`.
    - Reserve `ADMIN_API_TOKENS` (which unlock `force_refresh=true`) strictly for trusted staff/admin tooling.
    - **Never** embed gateway Bearer tokens in client-side browser JavaScript; proxy through your backend (e.g. `qrvlive-backend`) instead.
-4. **Respect the Stateless Observer Boundary:**
-   - OryxGate computes live fleet fusion and identifies stopped airframes (`TOD / AP+ Hold`), but does **not** manage Discord DM notification waves, escalation timers, or claim state transitions. Those remain in the Discord bot.
+4. **Respect the Monitor Boundary:**
+   - OryxGate owns takeoff timers, stopped flights and route alerts. Read and change them through `/api/v1/monitors` and `/api/v1/alerts`, never with SQL. Discord messages remain in the Discord bot.
 
 ---
 

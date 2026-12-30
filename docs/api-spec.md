@@ -361,6 +361,7 @@ Claims an organization aircraft / assigns crew to an IF v3 schedule (`live:sched
 }
 ```
 - **Error Responses:** `404 AIRCRAFT_NOT_FOUND`, `409 AIRCRAFT_ALREADY_CLAIMED`.
+- With `MONITOR_ENABLED`, this starts (or restarts) the takeoff timer of the schedule (section 3.8), unless the aircraft is hangared, in maintenance, or has an earlier flight to fly first. The claim succeeds even if the timer cannot be stored; the worker then starts it.
 
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/schedules/reorder`
 Moves open schedules directly below the assigned block, so they can be claimed next. No crew changes; claim afterwards.
@@ -418,6 +419,8 @@ Releases an active aircraft claim / unassigns crew from the IF v3 schedule.
 }
 ```
 
+- With `MONITOR_ENABLED`, the open monitor of the schedule becomes `unassigned` when no crew is left.
+
 #### `POST /api/v1/fleet/aircraft/{registration_or_id}/takeover`
 Hands a flight that is stopped in the air to another pilot: removes the current crew from the schedule in progress and assigns the new pilot.
 - **Auth Required:** Yes (`write` scope)
@@ -427,6 +430,7 @@ Hands a flight that is stopped in the air to another pilot: removes the current 
   - `404 NOT_FOUND`: unknown aircraft.
   - `409 CONFLICT`: the aircraft is not stopped in the air (resumed or landed); it has no schedule in flight; or the flight was already taken over (the schedule has crew and the last pilot is not among them).
 - If assigning the new pilot fails, the removed crew is put back.
+- With `MONITOR_ENABLED`, the stopped flight's monitor becomes `claimed`.
 - How long a flight must have been stopped is the caller's policy (OryxOps requires 6 hours).
 
 #### `POST /api/v1/fleet/refresh`
@@ -928,3 +932,138 @@ Returns synced Discord announcements from the shared `discord_announcements` tab
 The endpoint may serve stale cached results when the database is temporarily unavailable. If neither fresh data nor a cached response is available, it returns `503`.
 
 ---
+
+### 3.8. Monitors & Alerts
+
+Takeoff timers, stopped flights and route alerts, kept by the monitor worker. The rules are in [fleet-fusion-engine.md section 6](./fleet-fusion-engine.md#6-architectural-boundary-observer-and-monitor-owner). All responses use the standard envelope with `meta.timestamp` and `meta.request_id`, and nothing here is cached.
+
+**Monitor object** (all times are UTC):
+
+| Field | Type | Notes |
+| :--- | :--- | :--- |
+| `schedule_id` | string | Infinite Flight schedule UUID; one monitor per schedule |
+| `monitor_type` | `takeoff` \| `stopped` | |
+| `aircraft_id`, `registration` | string | |
+| `lifecycle` | `monitoring` \| `warned` \| `claimed` \| `unassigned` \| `resolved` | |
+| `timer_started_at` | datetime | Start of the takeoff timer, or when the aircraft stopped |
+| `parked_icao` | string? | Takeoff timers only |
+| `limit_hours` | integer? | Takeoff timers only; the deadline is `timer_started_at + limit_hours` |
+| `warning_sent_at`, `warning_attempts` | datetime?, integer | Recorded with `/ack` |
+| `claim_user_id` | string? | Infinite Flight user who holds the flight. It stays after an automatic release, so the pilot can be told |
+| `alert_channel_id`, `alert_message_id` | string? | Discord IDs, recorded with `/ack` |
+| `snapshot` | object? | `callsign`, `origin_icao`, `destination_icao`, `crew_user_ids` when the monitor started |
+| `updated_at` | datetime | |
+
+#### `GET /api/v1/monitors`
+Lists monitors, last changed first.
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:**
+  - `monitor_type` (optional): `takeoff` or `stopped`.
+  - `lifecycle` (optional): one of the five values.
+  - `registration_or_id` (optional): `A7-APC`, `A7APC` or aircraft UUID.
+  - `needs_notification` (boolean, optional): `true` lists what Discord was not told yet: stopped flights in `monitoring` without `alert_message_id`, and takeoff timers in `monitoring` that end within `MONITOR_WARNING_HOURS`. `false` lists the rest.
+  - `limit` (integer, optional, default `100`, 1 to 500).
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "count": 1,
+    "monitors": [
+      {
+        "schedule_id": "7df12345-0000-0000-0000-000000000001",
+        "monitor_type": "takeoff",
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "lifecycle": "monitoring",
+        "timer_started_at": "2026-12-30T08:00:00Z",
+        "parked_icao": "OTHH",
+        "limit_hours": 6,
+        "warning_sent_at": null,
+        "warning_attempts": 0,
+        "claim_user_id": "2d65f573-0ceb-4139-bf8c-4ae039367468",
+        "alert_channel_id": null,
+        "alert_message_id": null,
+        "snapshot": {
+          "callsign": "QTR101",
+          "origin_icao": "OTHH",
+          "destination_icao": "EGLL",
+          "crew_user_ids": ["2d65f573-0ceb-4139-bf8c-4ae039367468"]
+        },
+        "updated_at": "2026-12-30T08:00:00Z"
+      }
+    ]
+  },
+  "meta": { "timestamp": "2026-12-30T09:00:00Z", "request_id": "req_01hxyz999" }
+}
+```
+
+#### `GET /api/v1/monitors/{schedule_id}`
+One monitor, open or closed. `data` is the monitor object.
+- **Auth Required:** Yes (`read` scope)
+- **Error Responses:** `404` no monitor for this schedule.
+
+#### `POST /api/v1/monitors/{schedule_id}/ack`
+Records what was sent to Discord. Only the fields in the body change. `data` is the monitor object.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:**
+```json
+{
+  "warning_sent_at": "2026-12-30T12:00:00Z",
+  "warning_attempts": 1,
+  "alert_channel_id": "1304829103849102345",
+  "alert_message_id": "1304829103849102999"
+}
+```
+- A takeoff timer becomes `warned` when `warning_sent_at` is within its last `MONITOR_WARNING_HOURS`. An earlier reminder is stored and the later one is still due.
+- **Error Responses:** `404` no monitor for this schedule; `422` empty body or invalid value.
+
+#### `POST /api/v1/monitors/{schedule_id}/claim`
+Gives a stopped flight to a pilot: claims the monitor, then swaps the crew in Infinite Flight. Of two requests at the same time only one succeeds. `data` is the monitor object with `lifecycle: "claimed"`.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:** `{ "pilot_if_user_id": "<IF user UUID>" }`
+- **Error Responses:**
+  - `404`: no monitor for this schedule.
+  - `409`: not a stopped flight, already claimed or resolved; or the aircraft is not stopped on this schedule any more (resumed or landed).
+  - `429`, `502`, `503`: Infinite Flight failed. After any error past the first check, the monitor returns to what it was and removed crew is put back.
+
+#### `POST /api/v1/monitors/{schedule_id}/release`
+Takes all crew off the schedule in Infinite Flight and sets the monitor to `unassigned`. `data` is the monitor object.
+- **Auth Required:** Yes (`write` scope)
+- **Request Body:** `{ "reason": "force_release" }` (`reason` is optional and only logged)
+- A schedule that has no crew any more only changes the monitor.
+- **Error Responses:** `404` no monitor for this schedule; `409` the monitor is already `unassigned` or `resolved`, or the schedule is no longer open; `429`, `502`, `503` Infinite Flight failed and the monitor is unchanged.
+
+#### `GET /api/v1/alerts`
+Status and route availability of every aircraft, by registration.
+- **Auth Required:** Yes (`read` scope)
+- **Query Parameters:** `needs_route_alert` (boolean, optional): `true` lists aircraft that ran out of routes and were not announced yet, `false` the rest.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "count": 1,
+    "alerts": [
+      {
+        "aircraft_id": "c1f1076b-df2b-4ba5-8968-3e4dfcf23d9b",
+        "registration": "A7-APA",
+        "status_text": "PARKED AT OTHH",
+        "has_active_routes": false,
+        "route_alert_sent": false,
+        "updated_at": "2026-12-30T08:00:00Z"
+      }
+    ]
+  },
+  "meta": { "timestamp": "2026-12-30T09:00:00Z", "request_id": "req_01hxyz999" }
+}
+```
+
+#### `POST /api/v1/alerts/{aircraft_id}/ack`
+Marks the route alert as sent. No body. `data` is the alert object. If the aircraft has routes again meanwhile, nothing changes.
+- **Auth Required:** Yes (`write` scope)
+- **Error Responses:** `404` unknown aircraft.
+
+**All of section 3.8:** `401` missing or invalid token, `403` missing scope, `503` the database is unavailable or the tables do not exist yet.
+
+**Environment variables:** `MONITOR_ENABLED`, `MONITOR_INTERVAL_SECONDS`, `MONITOR_HUB_HOURS`, `MONITOR_OUTSTATION_HOURS`, `MONITOR_WARNING_HOURS`, `MONITOR_HUB_ICAOS`, `MONITOR_PARTNER_HUBS`. See [configuration-spec.md](./configuration-spec.md#monitor-worker).

@@ -108,6 +108,9 @@ Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.
   - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
 - **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
   - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
+  - `list_organization_schedules()` returns the pages it has when a later page fails. `strict=True` raises instead; the monitor worker uses it, because a missing schedule means there that the flight is over.
+- **`AircraftFlight` (`GET /live/aircraft/{aircraftId}/flights`):** flight log of the airframe, newest first: `actualDepartureUtc` (takeoff), `actualArrivalUtc`, `originIcao`, `destinationIcao`, `callsign`, `crew`. Not linked to a schedule.
+- **`UserFlight` (`GET /users/{userId}/flights`):** logbook of a user: `created`, `callsign`, `totalTime` (minutes), `originAirport`, `destinationAirport`. It has no takeoff time, and `aircraftId` is the aircraft type.
   - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 5 Takeoff, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
 - **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
   - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
@@ -223,6 +226,40 @@ Stores the OAuth 2.0 PKCE tokens for signed-in Organization Admins used to commu
 | `invalid_reason` | `varchar(255)` | Nullable error reason when `is_valid = 0` (e.g. `invalid_grant`) |
 | `created_at` | `datetime` | Token creation timestamp |
 | `updated_at` | `datetime` | Last token refresh / update timestamp |
+
+#### Table: `if_schedule_monitor_state`
+Takeoff timers and stopped flights, one row per schedule. Only OryxGate writes it. Created by hand from `deploy/sql/monitors.sql`; the application never runs DDL. All times are UTC.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `schedule_id` | `varchar(64) (PK)` | Infinite Flight schedule UUID |
+| `monitor_type` | `varchar(16)` | `takeoff` or `stopped` |
+| `aircraft_id` | `varchar(64)` | Organization aircraft UUID |
+| `registration` | `varchar(32)` | Airframe registration |
+| `lifecycle` | `varchar(16)` | `monitoring`, `warned`, `claimed`, `unassigned` or `resolved` |
+| `timer_started_at` | `datetime` | Start of the timer, or when the aircraft stopped |
+| `parked_icao` | `varchar(8)` | Nullable, takeoff only |
+| `limit_hours` | `int` | Nullable, takeoff only |
+| `warning_sent_at` | `datetime` | Nullable |
+| `warning_attempts` | `int` | Default 0 |
+| `claim_user_id` | `varchar(64)` | Nullable, Infinite Flight user UUID |
+| `alert_channel_id`, `alert_message_id` | `varchar(32)` | Nullable, Discord IDs |
+| `snapshot_json` | `text` | Nullable; callsign, route and crew when the monitor started |
+| `updated_at` | `datetime` | Set by OryxGate |
+
+Index: `(monitor_type, lifecycle)`.
+
+#### Table: `if_aircraft_alerts`
+Status and route availability, one row per aircraft. Only OryxGate writes it.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `aircraft_id` | `varchar(64) (PK)` | Organization aircraft UUID |
+| `registration` | `varchar(32)` | Airframe registration |
+| `status_text` | `varchar(128)` | e.g. `PARKED AT OTHH` |
+| `has_active_routes` | `tinyint(1)` | Whether an open schedule is left |
+| `route_alert_sent` | `tinyint(1)` | Whether running out of routes was announced |
+| `updated_at` | `datetime` | Set by OryxGate |
 
 #### Table: `pireps`
 | Column | Type | Description |
