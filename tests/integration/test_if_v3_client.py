@@ -161,12 +161,16 @@ async def test_429_parses_seconds_from_body_and_retries(
 
     route = respx.get(f"{V3_BASE}/live/organizations/{ORG_ID}/aircraft").mock(
         side_effect=[
-            httpx.Response(429, json={"message": "Rate limit exceeded. Please retry after 5 seconds."}),
+            httpx.Response(
+                429, json={"message": "Rate limit exceeded. Please retry after 5 seconds."}
+            ),
             httpx.Response(200, json={"result": [{"id": "ac-9"}]}),
         ]
     )
 
-    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
+    async with IFLiveClient(
+        _single_token_manager(), organization_id=ORG_ID, jitter=False
+    ) as client:
         result = await client.list_organization_aircraft()
 
     assert result == [{"id": "ac-9"}]
@@ -193,7 +197,9 @@ async def test_429_parses_retry_after_header(
         ]
     )
 
-    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
+    async with IFLiveClient(
+        _single_token_manager(), organization_id=ORG_ID, jitter=False
+    ) as client:
         pos = await client.get_aircraft_position("ac-1")
 
     assert pos == {"aircraftId": "ac-1"}
@@ -567,7 +573,9 @@ async def test_429_fails_fast_when_retry_after_exceeds_max_sleep(
         return_value=httpx.Response(429, text="Please retry after 52 seconds")
     )
 
-    async with IFLiveClient(_single_token_manager(), organization_id=ORG_ID, jitter=False) as client:
+    async with IFLiveClient(
+        _single_token_manager(), organization_id=ORG_ID, jitter=False
+    ) as client:
         with pytest.raises(IFLiveRateLimitError) as exc_info:
             await client.list_organization_aircraft()
 
@@ -767,7 +775,6 @@ async def test_server_token_unauthorized_client_falls_back_to_admin_pool(
     assert token_calls == 1
 
 
-
 @respx.mock
 async def test_list_liveries_uses_the_shared_liveries_path() -> None:
     route = respx.get(f"{V3_BASE}/aircraft/liveries").mock(
@@ -795,3 +802,161 @@ async def test_reorder_aircraft_schedule_sends_the_move() -> None:
         assert await client.reorder_aircraft_schedule("ac-1", "s2", after_id=None) is True
 
     assert orjson.loads(route.calls.last.request.content) == {"scheduleId": "s2", "afterId": None}
+
+
+@respx.mock
+async def test_create_aircraft_schedule_sends_briefing_and_times() -> None:
+    """A timed cargo create forwards briefing and both scheduled times (GATE-9/#102)."""
+    route = respx.post(f"{V3_BASE}/live/aircraft/ac-1/schedules").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": {"id": "sched-9"}})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        created = await client.create_aircraft_schedule(
+            "ac-1",
+            callsign="QTR8102",
+            origin_icao="OTHH",
+            destination_icao="EBLG",
+            flight_type=3,
+            is_timeless=False,
+            briefing="QRV CARGO DISPATCH",
+            scheduled_departure_utc=datetime(2026, 12, 31, 18, 30, tzinfo=UTC),
+            scheduled_arrival_utc="2026-12-31T23:45:00Z",
+        )
+
+    assert created == {"id": "sched-9"}
+    assert orjson.loads(route.calls.last.request.content) == {
+        "callsign": "QTR8102",
+        "flightType": 3,
+        "originIcao": "OTHH",
+        "destinationIcao": "EBLG",
+        "isTimeless": False,
+        "briefing": "QRV CARGO DISPATCH",
+        "scheduledDepartureUtc": "2026-12-31T18:30:00Z",
+        "scheduledArrivalUtc": "2026-12-31T23:45:00Z",
+    }
+
+
+@respx.mock
+async def test_create_aircraft_schedule_timeless_omits_times_and_empty_briefing() -> None:
+    """A timeless create omits the times and an empty briefing from the body."""
+    route = respx.post(f"{V3_BASE}/live/aircraft/ac-1/schedules").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": {"id": "sched-1"}})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        created = await client.create_aircraft_schedule(
+            "ac-1",
+            callsign="QTR8102",
+            origin_icao="OTHH",
+            destination_icao="EBLG",
+        )
+
+    assert created == {"id": "sched-1"}
+    assert orjson.loads(route.calls.last.request.content) == {
+        "callsign": "QTR8102",
+        "flightType": 1,
+        "originIcao": "OTHH",
+        "destinationIcao": "EBLG",
+        "isTimeless": True,
+    }
+
+
+@respx.mock
+async def test_update_aircraft_schedule_puts_the_same_body_as_create() -> None:
+    """PUT /live/schedules/{id} sends the ScheduleRequest body and returns the Schedule."""
+    route = respx.put(f"{V3_BASE}/live/schedules/sched-9").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "errorCode": 0,
+                "result": {
+                    "id": "sched-9",
+                    "callsign": "QTR8102",
+                    "isTimeless": False,
+                    "scheduledDepartureUtc": "2026-12-31T18:30:00Z",
+                    "scheduledArrivalUtc": "2026-12-31T23:45:00Z",
+                },
+            },
+        )
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        updated = await client.update_aircraft_schedule(
+            "sched-9",
+            callsign="QTR8102",
+            origin_icao="OTHH",
+            destination_icao="EBLG",
+            flight_type=3,
+            is_timeless=False,
+            briefing="Updated",
+            scheduled_departure_utc="2026-12-31T18:30:00Z",
+            scheduled_arrival_utc="2026-12-31T23:45:00Z",
+        )
+
+    assert updated["id"] == "sched-9"
+    assert orjson.loads(route.calls.last.request.content) == {
+        "callsign": "QTR8102",
+        "flightType": 3,
+        "originIcao": "OTHH",
+        "destinationIcao": "EBLG",
+        "isTimeless": False,
+        "briefing": "Updated",
+        "scheduledDepartureUtc": "2026-12-31T18:30:00Z",
+        "scheduledArrivalUtc": "2026-12-31T23:45:00Z",
+    }
+
+
+@respx.mock
+async def test_update_aircraft_schedule_resends_flight_plan() -> None:
+    """PUT resends the schedule's stored flightPlan so Infinite Flight keeps it."""
+    route = respx.put(f"{V3_BASE}/live/schedules/sched-9").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": {"id": "sched-9"}})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+    plan = {"flightPlanItems": [{"name": "KLAX", "identifier": "KLAX"}]}
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        updated = await client.update_aircraft_schedule(
+            "sched-9",
+            callsign="PJX421",
+            origin_icao="KLAX",
+            destination_icao="KJFK",
+            is_timeless=True,
+            flight_plan=plan,
+        )
+
+    assert updated == {"id": "sched-9"}
+    assert orjson.loads(route.calls.last.request.content)["flightPlan"] == plan
+
+
+@respx.mock
+async def test_delete_aircraft_schedule_returns_true() -> None:
+    """DELETE /live/schedules/{id} returns the boolean result."""
+    route = respx.delete(f"{V3_BASE}/live/schedules/sched-9").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": True})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        assert await client.delete_aircraft_schedule("sched-9") is True
+
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_delete_aircraft_schedule_404_raises_without_retry() -> None:
+    """An unknown schedule raises IFLiveAPIError immediately (no ambiguous retry)."""
+    route = respx.delete(f"{V3_BASE}/live/schedules/missing").mock(
+        return_value=httpx.Response(404, json={"errorCode": 5})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+
+    async with IFLiveClient(manager, organization_id=ORG_ID, max_retries=3) as client:
+        with pytest.raises(IFLiveAPIError):
+            await client.delete_aircraft_schedule("missing")
+
+    assert route.call_count == 1
