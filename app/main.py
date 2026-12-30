@@ -80,7 +80,8 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 
 
 def history_db(app: FastAPI) -> DatabaseManager:
-    return getattr(app.state, "db_manager", None) or get_db_manager()
+    state = app.state
+    return getattr(state, "db_manager", None) or getattr(state, "db", None) or get_db_manager()
 
 
 async def save_request_history(app: FastAPI) -> None:
@@ -95,6 +96,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan manager for startup and shutdown hooks."""
     if not hasattr(app.state, "start_time") or app.state.start_time is None:
         app.state.start_time = time.monotonic()
+    settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+    if not isinstance(getattr(app.state, "db", None), DatabaseManager):
+        app.state.db = DatabaseManager(settings_provider())
     saver = asyncio.create_task(save_request_history(app))
     yield
     saver.cancel()
@@ -104,6 +108,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     warmer = getattr(app.state, "fleet_warmer", None)
     if warmer is not None:
         await warmer.stop()
+    db: DatabaseManager | None = getattr(app.state, "db", None)
+    if db is not None:
+        await db.close()
     identity: FastAPI | None = app.state.identity_app
     if identity is not None:
         # Mounted apps get no lifespan events of their own.
