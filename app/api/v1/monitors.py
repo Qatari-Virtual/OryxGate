@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from app.api.v1.fleet import (
     LIVE_SNAPSHOT_CACHE_KEY,
     FleetClaimProvider,
+    _get_reorder_lock,
     build_organization_schedule_items,
     get_app_cache,
     get_app_db,
@@ -216,7 +217,7 @@ async def claim_monitor(
         raise _conflict(f"The flight on '{before.registration}' is already claimed or over.")
     try:
         await swap_stopped_crew(
-            provider, cache, before.aircraft_id, pilot, expected_schedule_id=schedule_id
+            request, provider, cache, before.aircraft_id, pilot, expected_schedule_id=schedule_id
         )
     except Exception:
         await monitors.undo_claim(before, pilot)
@@ -240,17 +241,19 @@ async def release_monitor(
     monitor = await _get_monitor(monitors, schedule_id)
     if monitor.lifecycle not in OPEN:
         raise _conflict(f"The monitor of schedule '{schedule_id}' is already closed.")
-    # Read from Infinite Flight, not the cache.
-    schedules = build_organization_schedule_items(await provider.list_schedules(), [])
-    schedule = next((item for item in schedules if item.id == schedule_id), None)
-    if schedule is None:
-        raise _conflict(f"Schedule '{schedule_id}' is no longer open.")
-    try:
-        for member in schedule.crew:
-            await provider.remove_crew(schedule_id, member.user_id)
-    finally:
-        cache.invalidate("upstream:v3:schedules")
-        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+    # Serialize with claims and schedule changes on this aircraft.
+    async with _get_reorder_lock(request, monitor.aircraft_id):
+        # Read from Infinite Flight, not the cache.
+        schedules = build_organization_schedule_items(await provider.list_schedules(), [])
+        schedule = next((item for item in schedules if item.id == schedule_id), None)
+        if schedule is None:
+            raise _conflict(f"Schedule '{schedule_id}' is no longer open.")
+        try:
+            for member in schedule.crew:
+                await provider.remove_crew(schedule_id, member.user_id)
+        finally:
+            cache.invalidate("upstream:v3:schedules")
+            cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
     await monitors.move(schedule_id, MonitorLifecycle.UNASSIGNED, allowed=OPEN)
     logger.info(
         "Released %s (schedule %s): %s", monitor.registration, schedule_id, body.reason or "-"

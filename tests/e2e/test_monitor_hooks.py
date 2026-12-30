@@ -59,7 +59,7 @@ class ClaimProvider:
         found = self.crew.get(schedule_id)
         return None if found is None else set(found)
 
-    async def create_schedule(self, aircraft_id: str, **details: str) -> str:
+    async def create_schedule(self, aircraft_id: str, **details: Any) -> str:
         self.crew["s-new"] = set()
         return "s-new"
 
@@ -279,3 +279,5 @@ async def test_source_reads_flights_and_removes_crew(source: GatewayMonitorSourc
         await source.remove_crew("s-1", "a")
         assert removal.called
         source.forget_schedules()
+        assert source.crew_lock("ac-1") is source.crew_lock("ac-1")
+        assert source.crew_lock("ac-1") is not source.crew_lock("ac-2")

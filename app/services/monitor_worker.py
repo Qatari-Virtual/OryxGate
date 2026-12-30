@@ -61,6 +61,10 @@ class MonitorSource(Protocol):
 
     async def remove_crew(self, schedule_id: str, user_id: str) -> None: ...
 
+    def crew_lock(self, aircraft_id: str) -> asyncio.Lock:
+        """Held by everything that changes the crew or schedules of this aircraft."""
+        ...
+
     def forget_schedules(self) -> None:
         """Drop cached schedules after a change."""
         ...
@@ -365,7 +369,8 @@ class MonitorWorker:
         limit = timedelta(hours=monitor.limit_hours or self._settings.monitor_outstation_hours)
         if self._clock() < monitor.timer_started_at + limit:
             return monitor
-        return await self._release(monitor)
+        async with self._source.crew_lock(monitor.aircraft_id):
+            return await self._release(monitor)
 
     async def _release(self, monitor: ScheduleMonitor) -> ScheduleMonitor:
         """Take the crew off a flight that did not depart in time.

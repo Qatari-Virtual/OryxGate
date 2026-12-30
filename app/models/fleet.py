@@ -39,7 +39,9 @@ class MultiplayerMetadata(BaseModel):
     is_in_multiplayer: bool = Field(
         default=False, description="Whether aircraft is currently active in a multiplayer session"
     )
-    flight_id: str | None = Field(default=None, description="Infinite Flight multiplayer flight UUID")
+    flight_id: str | None = Field(
+        default=None, description="Infinite Flight multiplayer flight UUID"
+    )
     session_id: str | None = Field(
         default=None, description="Infinite Flight multiplayer session UUID"
     )
@@ -74,10 +76,18 @@ class ScheduleMetadata(BaseModel):
     )
     sequence: int | None = Field(default=None, description="Schedule sequence order")
     is_timeless: bool | None = Field(
-        default=None, description="Whether the schedule has no fixed departure time"
+        default=None,
+        description="True when the schedule has no times and pilots fly it when they want",
     )
     scheduled_departure_utc: datetime | None = Field(
-        default=None, description="Scheduled departure UTC timestamp"
+        default=None,
+        description="Planned departure UTC; null for timeless legs "
+        "(Infinite Flight reports 0001-01-01T00:00:00Z)",
+    )
+    scheduled_arrival_utc: datetime | None = Field(
+        default=None,
+        description="Planned arrival UTC; null for timeless legs "
+        "(Infinite Flight reports 0001-01-01T00:00:00Z)",
     )
     actual_departure_utc: datetime | None = Field(
         default=None, description="Actual departure UTC timestamp"
@@ -91,6 +101,7 @@ class ScheduleMetadata(BaseModel):
 
     @field_validator(
         "scheduled_departure_utc",
+        "scheduled_arrival_utc",
         "actual_departure_utc",
         "actual_arrival_utc",
         "updated_at",
@@ -98,9 +109,11 @@ class ScheduleMetadata(BaseModel):
     )
     @classmethod
     def _coerce_schedule_datetimes_utc(cls, v: Any) -> datetime | None:
-        if v is None:
+        """Normalize upstream times and map 0001-01-01, sent for no time, to null."""
+        if v is None or v == "":
             return None
-        return normalize_utc_datetime(v)
+        parsed = normalize_utc_datetime(v)
+        return parsed if parsed.year > 1 else None
 
 
 class OrganizationScheduleItem(ScheduleMetadata):

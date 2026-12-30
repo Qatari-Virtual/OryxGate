@@ -80,6 +80,7 @@ class World:
         self.logbooks: dict[str, list[dict[str, Any]]] = {}
         self.removed: list[tuple[str, str]] = []
         self.broken: set[str] = set()
+        self.lock = asyncio.Lock()
         self.worker = MonitorWorker(
             source=self,
             monitors=self.monitors,
@@ -114,6 +115,7 @@ class World:
         return self.logbooks.get(user_id, [])
 
     async def remove_crew(self, schedule_id: str, user_id: str) -> None:
+        assert self.lock.locked()
         self._answer(f"remove_crew:{user_id}")
         self.removed.append((schedule_id, user_id))
         self.legs = [
@@ -122,6 +124,9 @@ class World:
             else leg
             for leg in self.legs
         ]
+
+    def crew_lock(self, aircraft_id: str) -> asyncio.Lock:
+        return self.lock
 
     def forget_schedules(self) -> None:
         return None
@@ -383,6 +388,16 @@ async def test_flight_in_the_logbook_keeps_the_crew(
     world.logbooks = {"a": [{"created": world.now.isoformat(), **entry}]}
     await world.after(hours=6)
     assert world.removed == ([] if flown else [("s-1", "a")])
+
+
+async def test_release_waits_for_a_claim_in_progress(world: World) -> None:
+    await world.worker.run_cycle()
+    async with world.lock:
+        cycle = asyncio.create_task(world.after(hours=6))
+        await asyncio.sleep(0.05)
+        world.legs = [_leg(crew=("b",))]
+    await cycle
+    assert world.removed == []
 
 
 async def test_schedule_is_read_again_before_the_release(world: World) -> None:

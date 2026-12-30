@@ -1,5 +1,6 @@
 """Connects the monitor worker to the gateway's cache, database and Infinite Flight clients."""
 
+import asyncio
 from typing import Any
 
 from fastapi import FastAPI
@@ -8,6 +9,7 @@ from starlette.requests import Request
 from app.api.v1.fleet import (
     LIVE_SNAPSHOT_CACHE_KEY,
     MIN_LIVE_FLIGHTS_TTL_SECONDS,
+    _get_reorder_lock,
     build_organization_schedule_items,
     get_app_cache,
     get_app_db,
@@ -34,6 +36,7 @@ class GatewayMonitorSource:
         # The providers take a request only to reach app.state.
         request = Request({"type": "http", "app": app})
         db = get_app_db(request, settings)
+        self._request = request
         self._settings = settings
         self._cache = get_app_cache(request, get_fleet_clock())
         fetcher = get_fleet_fetcher(request, settings, self._cache, db)
@@ -76,6 +79,9 @@ class GatewayMonitorSource:
 
     async def remove_crew(self, schedule_id: str, user_id: str) -> None:
         await self._claims.remove_crew(schedule_id, user_id)
+
+    def crew_lock(self, aircraft_id: str) -> asyncio.Lock:
+        return _get_reorder_lock(self._request, aircraft_id)
 
     def forget_schedules(self) -> None:
         self._cache.invalidate(SCHEDULES_CACHE_KEY)
