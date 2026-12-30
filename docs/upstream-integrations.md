@@ -85,12 +85,19 @@ Infinite Flight v3 returns a `429` status when throttled. The response body cont
   - `GET /live/organizations/{organization_id}/members` (`list_organization_members`, scope `live:members.read`)
   - `GET /live/aircraft/{aircraft_id}/position` (`get_aircraft_position`, scope `live:aircraft.read`)
   - `GET /live/organizations/{organization_id}/schedules` (`list_organization_schedules`, scope `live:schedules.read`, paginated `Page` of `Schedule`, auto-paginates when `page` is omitted)
+  - `GET /live/aircraft/{aircraft_id}/schedules` (schedules for one aircraft; not wrapped by `IFLiveClient` — the organization feed covers it)
+  - `POST /live/aircraft/{aircraft_id}/schedules` (`create_aircraft_schedule`, scope `live:schedules.write`; body per `ScheduleRequest` below — `callsign`, `flightType`, `originIcao`, `destinationIcao`, `isTimeless`, optional `briefing`, and `scheduledDepartureUtc`/`scheduledArrivalUtc` when the leg is timed. Appends to the end of the aircraft's list. Returns the created `Schedule`. Not retried on ambiguous network failures.)
+  - `PUT /live/schedules/{schedule_id}` (`update_aircraft_schedule`, scope `live:schedules.write`; same body as create. Returns the updated `Schedule`. Not retried on ambiguous network failures.)
+  - `DELETE /live/schedules/{schedule_id}` (`delete_aircraft_schedule`, scope `live:schedules.write`; no body, result is a boolean. Not retried on ambiguous network failures.)
+  - `PUT /live/aircraft/{aircraft_id}/schedules/reorder` (`reorder_aircraft_schedule`, scope `live:schedules.write`; only `Scheduled` or `InFlight` statuses can move)
+  - `PUT /live/schedules/{schedule_id}/crew/{user_id}` (`assign_schedule_crew`, scope `live:schedules.write`; body `{"role": 0|1}`; at most 3 crew per schedule — HTTP `400` `errorCode: 10` beyond that)
+  - `DELETE /live/schedules/{schedule_id}/crew/{user_id}` (`remove_schedule_crew`, scope `live:schedules.write`)
 - **Public Data Endpoints (User Token or Server-to-Server, No Scope Required):**
   - `GET /sessions` (`get_sessions`)
   - `GET /sessions/{session_id}/flights` (`get_flights`)
   - `GET /sessions/{session_id}/flights/{flight_id}/route` (`get_flight_route`)
   - `GET /sessions/{session_id}/flights/{flight_id}/flightplan` (`get_flight_plan`)
-  - `GET /users/{user_id}/flights` (`get_user_flights`)
+  - `GET /users/{user_id}/flights` (`get_user_flights`): `UserFlight` records include `fuelUsedKg` (float?, null for legacy flights) and `landingStats[]` (added upstream 2026-06-01) with `timestamp`, `maxGForce`, `groundSpeed` (m/s), `indicatedAirspeed` (kts), `latitude`, `longitude`, `centerlineDistance` (m), `verticalSpeed` (m/s), `distanceFrom1kftMarker` (m), `groundRollDistance` (m), and `timeSinceLastLanding` (s). Passed through on `GET /api/v1/pilots/{if_user_id}/flights`.
 - **Error Hierarchy (`app/core/exceptions.py`):** `IFLiveAPIError` (base structured upstream error) and `IFLiveRateLimitError(IFLiveAPIError)`.
 
 #### PublicApi v3 Payload Contracts & Enums
@@ -107,7 +114,8 @@ Per the official Infinite Flight Live API v3 reference (`https://infiniteflight.
   - `userId` (uuid), `username` (string?), `role` (`0 Member, 1 Admin, 2 Owner`), `joinedAt` (UTC ISO 8601), `activeLifts` (number). Cached for `>= 300s` (`CACHE_TTL_ROSTER`) and used to populate `known_org_member_ids` in `LiveFleetService`.
 - **`Schedule` (`GET /live/organizations/{organizationId}/schedules`):**
   - Returns a `Page` (`result.items`, `totalPages`) of open schedules (not `Cancelled` and not `Arrived`), sorted by aircraft then `sequence`.
-  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 5 Takeoff, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived`), `callsign`, `aircraftId` (persistent org aircraft ID), `originIcao`, `destinationIcao`, `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role`).
+  - `status` (`ScheduledFlightStatus`: `0 Unknown, 1 Scheduled, 2 Boarding, 3 Boarded, 4 TaxiingToRunway, 6 InFlight, 7 Diverted, 8 Delayed, 9 Cancelled, 10 TaxiingToParking, 11 Arrived` — there is no value 5), `callsign`, `aircraftId` (persistent org aircraft ID), `flightType` (`PersistentFlightType`: `1 Commercial, 3 Cargo`, ...), `originIcao`, `destinationIcao`, `isTimeless` (bool), `scheduledDepartureUtc` / `scheduledArrivalUtc` (`0001-01-01T00:00:00Z` when `isTimeless` is `true`), `briefing` (string?), `crew` (`ScheduleCrewMember[]` with `userId`, `username`, `role` `0 Captain, 1 FirstOfficer`).
+  - `ScheduleRequest` (create/update body): `callsign` 1-32 characters, `flightType` valid enum, `originIcao` / `destinationIcao` 1-8 alphanumeric (stored uppercase), `isTimeless` (default `false` upstream; OryxGate always sends it explicitly, defaulting to `true` at the gateway), `scheduledDepartureUtc` / `scheduledArrivalUtc` required unless timeless (arrival must be after departure), `briefing` up to 4000 characters, `flightPlan` up to 16000 characters. Up to 3 crew per schedule; no per-aircraft queue-length limit is documented in the v3 reference.
 - **`FlightEntry` (`GET /sessions/{sessionId}/flights`):**
   - `flightId`, `userId`, `aircraftId` (aircraft type UUID), `liveryId` (livery/aircraft content UUID), `username`, `virtualOrganization`, `callsign`, `latitude`, `longitude`, `altitude`, `speed`, `verticalSpeed`, `track`, `heading`, `lastReport`, `pilotState`, `isConnected`. (Does not include `sessionName` or `isOnGround`.)
 
