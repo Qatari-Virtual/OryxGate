@@ -67,10 +67,12 @@ class _DefaultAircraftFlightsProvider:
         settings: Settings,
         server_token_provider: ServerTokenProvider | None = None,
         cooldowns: dict[int, float] | None = None,
+        rotation: dict[str, int] | None = None,
     ) -> None:
         self._settings = settings
         self._server_token_provider = server_token_provider
         self._cooldowns = cooldowns
+        self._rotation = rotation
 
     async def _run_with_client(
         self,
@@ -90,6 +92,7 @@ class _DefaultAircraftFlightsProvider:
                 ),
                 auth_base_url=self._settings.if_auth_base_url,
                 cooldowns=self._cooldowns,
+                rotation=self._rotation,
             )
             async with IFLiveClient(
                 token_manager,
@@ -124,11 +127,16 @@ def get_aircraft_flights_provider(
     if cooldowns is None:
         cooldowns = {}
         request.app.state.if_token_cooldowns = cooldowns
+    rotation: dict[str, int] | None = getattr(request.app.state, "if_flight_log_rotation", None)
+    if rotation is None:
+        rotation = {}
+        request.app.state.if_flight_log_rotation = rotation
     server_token_provider = get_server_token_provider(request, settings)
     return _DefaultAircraftFlightsProvider(
         settings=settings,
         server_token_provider=server_token_provider,
         cooldowns=cooldowns,
+        rotation=rotation,
     )
 
 

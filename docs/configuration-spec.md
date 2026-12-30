@@ -44,6 +44,18 @@ OryxGate relies on environment variables for external service integration creden
 | `CACHE_TTL_POSITIONS` | `int` | `30`    | Infinite Flight v3 aircraft positions TTL (30 seconds)     |
 | `CACHE_TTL_SCHEDULES` | `int` | `60`    | Infinite Flight v3 organization schedules TTL (60 seconds) |
 
+### Monitor Worker
+
+| Variable Name | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `MONITOR_ENABLED` | `bool` | `False` | Runs the worker and lets claims and releases write monitors. Turn it on after creating the tables in `deploy/sql/monitors.sql`. |
+| `MONITOR_INTERVAL_SECONDS` | `int` | `60` | Pause between two cycles, at least 60. |
+| `MONITOR_HUB_HOURS` | `int` | `6` | Takeoff limit at a hub. |
+| `MONITOR_OUTSTATION_HOURS` | `int` | `12` | Takeoff limit elsewhere. |
+| `MONITOR_WARNING_HOURS` | `int` | `2` | A reminder is due this long before the limit. |
+| `MONITOR_HUB_ICAOS` | `list[str]` | `OTHH` | Hubs, comma-delimited or a JSON array. |
+| `MONITOR_PARTNER_HUBS` | `dict[str, list[str]]` | The partner fleet | JSON object with the hubs of each partner aircraft by registration, e.g. `{"B-LRO": ["VHHH"]}`. They replace `MONITOR_HUB_ICAOS` for that aircraft. |
+
 ---
 
 The sign-in service has its own settings (`AUTH_*`), listed in [identity-service-spec.md](./identity-service-spec.md#2-configuration).

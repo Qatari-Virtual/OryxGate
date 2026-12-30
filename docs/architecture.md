@@ -81,7 +81,7 @@ The heart of OryxGate. Infinite Flight does not expose a single fleet endpoint; 
 - **Null Island Filtering:** Explicitly filters out all coordinates within $\pm 0.001^\circ$ of `(0.0, 0.0)` during flight plan parsing and corridor scoring to eliminate corrupted telemetry artifacts.
 - **The Fusion Engine:** Matches v2 active flights to v3 organization airframes using a multi-pass heuristic (callsign token extraction, airline IATA/ICAO translation, crew pilot user ID, and route corridor projection).
 - **Incident Detection:** Identifies aircraft stopped in the air (e.g., AP+ holding at Top of Descent / TOD or paused) and calculates stopped duration and last known pilot.
-- **Stateless Observer Boundary (Phases 1–4):** OryxGate operates as a pure, stateless telemetry gateway. It identifies stopped aircraft and calculates duration/TOD status. It leaves Discord DM notification waves, escalation timers, and claim state transitions in MySQL `stopped_flights` to the Discord bot.
+- **Stateless Observer Boundary:** The fusion engine only observes. Takeoff timers and stopped flights are stored by the monitor worker (section 6).
 
 ### C. Caching Layer & Rate Limit Shielding
 Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance by enforcing in-memory TTLs:
@@ -132,4 +132,20 @@ Infinite Flight enforces strict polling minimums. OryxGate guarantees compliance
 
 `app/identity/` is an OpenID Connect provider for Qatari Virtual applications. The gateway process mounts it for `auth.qatarivirtual.com` only, to save resources on the small VPS.
 
-It is **the one stateful exception** to the gateway's stateless boundary: it stores sessions and authorization codes and upgrades weak `pilots.password` hashes. Gateway code does not handle pilot passwords, and the sign-in code does not read Infinite Flight credentials. See [identity-service-spec.md](./identity-service-spec.md).
+It is one of **two stateful exceptions** to the gateway's stateless boundary (the other is section 6): it stores sessions and authorization codes and upgrades weak `pilots.password` hashes. Gateway code does not handle pilot passwords, and the sign-in code does not read Infinite Flight credentials. See [identity-service-spec.md](./identity-service-spec.md).
+
+---
+
+## 6. Monitor Worker (same process)
+
+`app/services/monitor_worker.py` is one background task, started and stopped by `lifespan()`. It relies on the gateway running a **single worker process**. It is off unless `MONITOR_ENABLED=true`, because its tables are created by hand (`deploy/sql/monitors.sql`).
+
+Every `MONITOR_INTERVAL_SECONDS` (at least 60) it:
+
+1. reads all open schedules and the live snapshot, sharing both with the cache;
+2. closes monitors whose flight departed, resumed, landed or was cancelled;
+3. starts takeoff timers and stopped flights that are missing;
+4. takes the crew off flights whose takeoff timer ran out;
+5. updates the status and route availability of each aircraft.
+
+An upstream or database error ends the cycle, or only the flight it concerns, and the next cycle tries again. The rules are in [fleet-fusion-engine.md](./fleet-fusion-engine.md#6-architectural-boundary-observer-and-monitor-owner), the endpoints in [api-spec.md](./api-spec.md#38-monitors--alerts).

@@ -19,6 +19,7 @@ from starlette.routing import Host
 from app import __version__
 from app.api.dev import router as dev_router
 from app.api.v1 import v1_router
+from app.api.v1.monitor_source import build_monitor_worker
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
 from app.identity.main import create_identity_app
@@ -81,7 +82,8 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 
 
 def history_db(app: FastAPI) -> DatabaseManager:
-    return getattr(app.state, "db_manager", None) or get_db_manager()
+    state = app.state
+    return getattr(state, "db_manager", None) or getattr(state, "db", None) or get_db_manager()
 
 
 async def save_request_history(app: FastAPI) -> None:
@@ -105,9 +107,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan manager for startup and shutdown hooks."""
     if not hasattr(app.state, "start_time") or app.state.start_time is None:
         app.state.start_time = time.monotonic()
+    settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+    settings = settings_provider()
+    if not isinstance(getattr(app.state, "db", None), DatabaseManager):
+        app.state.db = DatabaseManager(settings)
     saver = asyncio.create_task(save_request_history(app))
     pruner = asyncio.create_task(prune_flight_log_cache(app))
+    monitor_worker = build_monitor_worker(app, settings) if settings.monitor_enabled else None
+    if monitor_worker is not None:
+        monitor_worker.start()
     yield
+    if monitor_worker is not None:
+        await monitor_worker.stop()
     pruner.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await pruner
@@ -118,6 +129,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     warmer = getattr(app.state, "fleet_warmer", None)
     if warmer is not None:
         await warmer.stop()
+    db: DatabaseManager | None = getattr(app.state, "db", None)
+    if db is not None:
+        await db.close()
     identity: FastAPI | None = app.state.identity_app
     if identity is not None:
         # Mounted apps get no lifespan events of their own.

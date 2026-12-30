@@ -11,9 +11,7 @@
       "client_id": "oryxpace",
       "name": "Oryxpace",
       "client_secret_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "redirect_uris": [
-        "https://REPLACE-oryxpace-host.qatarivirtual.com/auth/sso/callback"
-      ],
+      "redirect_uris": ["https://staff.qatarivirtual.com/auth/sso/callback"],
       "post_logout_redirect_uris": ["https://staff.qatarivirtual.com/"]
     },
     {

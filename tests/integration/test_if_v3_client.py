@@ -960,3 +960,13 @@ async def test_delete_aircraft_schedule_404_raises_without_retry() -> None:
             await client.delete_aircraft_schedule("missing")
 
     assert route.call_count == 1
+
+
+async def test_short_lived_managers_take_turns(token_model: FakeTokenModel) -> None:
+    """The fleet sweep builds a manager per page and still has to spread over the admins."""
+    rotation: dict[str, int] = {}
+    leased = []
+    for _ in range(3):
+        manager = TokenManager(token_model, client_id="c", rotation=rotation)  # type: ignore[arg-type]
+        leased.append((await manager.get_next_token()).pilot_id)
+    assert leased == [1, 2, 1]
