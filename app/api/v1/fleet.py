@@ -5,7 +5,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime
 from typing import Annotated, Any, Protocol
 
@@ -27,7 +27,9 @@ from app.models.fleet import (
     ScheduleMetadata,
 )
 from app.models.health import ResponseMeta
+from app.models.monitors import OPEN, MonitorLifecycle, MonitorSnapshot
 from app.models.oauth import IFLiveTokensModel, normalize_utc_datetime
+from app.repositories.monitors import MonitorsRepository, MonitorStoreError, utc_now
 from app.services.airports import load_airport_coords
 from app.services.fleet_fusion import (
     FleetEvent,
@@ -38,6 +40,7 @@ from app.services.fleet_fusion import (
     is_inactive_schedule_status,
     normalize_schedule_status,
 )
+from app.services.monitor_worker import can_run_timer, flight_snapshot, takeoff_monitor
 from app.services.parked_positions import remember_and_fill
 from app.services.schedule_reorder import ReorderError, reorder_schedules
 from app.services.token_manager import ServerTokenProvider, TokenManager
@@ -250,7 +253,7 @@ def _get_fleet_event_tracker(request: Request) -> FleetEventTracker:
     return tracker
 
 
-def _wrap_tracked_fetcher(request: Request, fleet_fetcher: FleetFetcher) -> FleetFetcher:
+def wrap_tracked_fetcher(request: Request, fleet_fetcher: FleetFetcher) -> FleetFetcher:
     tracker = _get_fleet_event_tracker(request)
 
     async def _tracked() -> LiveFleetSnapshot:
@@ -597,7 +600,7 @@ async def get_live_fleet(
                 request.app.state.last_fleet_force_refresh_at = now
 
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
-    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
+    tracked_fetcher = wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
         tracked_fetcher,
@@ -647,7 +650,7 @@ async def get_stopped_fleet(
 ) -> StoppedFleetResponse:
     """Return stopped aircraft requiring pilot intervention from the live fleet snapshot."""
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
-    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
+    tracked_fetcher = wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
         tracked_fetcher,
@@ -705,7 +708,7 @@ async def get_aircraft_detail(
 ) -> AircraftDetailResponse:
     """Lookup a single organization aircraft by registration or UUID."""
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
-    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
+    tracked_fetcher = wrap_tracked_fetcher(request, fleet_fetcher)
     lookup = await cache.get_or_fetch(
         LIVE_SNAPSHOT_CACHE_KEY,
         tracked_fetcher,
@@ -1023,6 +1026,22 @@ def get_fleet_claim_provider(
     )
 
 
+def get_monitors_repository(
+    db: Annotated[DatabaseManager, Depends(get_app_db)],
+) -> MonitorsRepository:
+    """FastAPI dependency returning the takeoff timer and stopped flight store."""
+    return MonitorsRepository(db)
+
+
+@contextlib.contextmanager
+def _keep_going(action: str, schedule_id: str) -> Iterator[None]:
+    """The crew already changed in Infinite Flight, so a monitor problem must not fail the request."""
+    try:
+        yield
+    except MonitorStoreError as exc:
+        logger.warning("Could not store the %s of schedule %s: %s", action, schedule_id, exc)
+
+
 async def _resolve_aircraft_schedule_crew(
     provider: FleetClaimProvider,
     aircraft: LiveAircraftState,
@@ -1121,6 +1140,8 @@ async def claim_aircraft(
     _caller: Annotated[CallerContext, Depends(require_scope("write"))],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
     provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    monitors: Annotated[MonitorsRepository, Depends(get_monitors_repository)],
 ) -> ClaimAircraftResponse:
     """Claim an organization aircraft by assigning crew to an IF v3 schedule."""
     aircraft = await provider.resolve_aircraft(registration_or_id)
@@ -1167,6 +1188,25 @@ async def claim_aircraft(
     cache.invalidate("upstream:v3:schedules")
     cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
 
+    flight = aircraft.active_schedule
+    # With an earlier crewed flight, the worker starts this timer once that one is flown.
+    is_next = flight is None or not flight.crew or flight.id == schedule_id
+    if settings.monitor_enabled and is_next and can_run_timer(aircraft):
+        crew = [body.pilot_if_user_id]
+        if flight is not None and flight.id == schedule_id:
+            details = flight_snapshot(flight, crew)
+        else:
+            details = MonitorSnapshot(
+                callsign=body.callsign,
+                origin_icao=body.origin_icao,
+                destination_icao=body.destination_icao,
+                crew_user_ids=crew,
+            )
+        with _keep_going("takeoff timer", schedule_id):
+            await monitors.start(
+                takeoff_monitor(settings, aircraft, schedule_id, details, utc_now())
+            )
+
     return ClaimAircraftResponse(
         success=True,
         data=ClaimAircraftData(
@@ -1183,21 +1223,18 @@ async def claim_aircraft(
     )
 
 
-@router.post(
-    "/aircraft/{registration_or_id}/takeover",
-    response_model=ClaimAircraftResponse,
-    summary="Take Over A Stopped Flight",
-    description="Replace the crew of a flight stopped in the air (requires write scope).",
-)
-async def takeover_aircraft(
+async def swap_stopped_crew(
+    provider: FleetClaimProvider,
+    cache: AsyncTTLCache,
     registration_or_id: str,
-    body: TakeoverAircraftRequest,
-    request: Request,
-    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
-    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
-    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
-) -> ClaimAircraftResponse:
-    """Hand a stopped flight to another pilot."""
+    pilot_if_user_id: str,
+    *,
+    expected_schedule_id: str | None = None,
+) -> tuple[LiveAircraftState, str]:
+    """Replace the crew of a flight stopped in the air. Returns the aircraft and its schedule ID.
+
+    Refuses when the flight went on, landed, was taken over, or is not the expected one.
+    """
     aircraft = await provider.resolve_aircraft(registration_or_id)
     if aircraft is None:
         raise HTTPException(
@@ -1214,6 +1251,8 @@ async def takeover_aircraft(
     flying = (schedule.status or "").replace("_", "").lower() if schedule else ""
     if schedule is None or schedule.id is None or flying not in ("inflight", "diverted"):
         raise conflict(f"Aircraft '{aircraft.registration}' has no flight in progress.")
+    if expected_schedule_id is not None and schedule.id != expected_schedule_id:
+        raise conflict(f"Aircraft '{aircraft.registration}' is on another flight now.")
 
     crew = await provider.get_schedule_crew(aircraft.aircraft_id, schedule.id)
     crew = crew if crew is not None else {member.user_id for member in schedule.crew}
@@ -1223,11 +1262,11 @@ async def takeover_aircraft(
 
     removed: list[str] = []
     try:
-        for member in sorted(crew - {body.pilot_if_user_id}):
+        for member in sorted(crew - {pilot_if_user_id}):
             await provider.remove_crew(schedule.id, member)
             removed.append(member)
-        if body.pilot_if_user_id not in crew:
-            await provider.assign_crew(schedule.id, body.pilot_if_user_id)
+        if pilot_if_user_id not in crew:
+            await provider.assign_crew(schedule.id, pilot_if_user_id)
     except Exception:
         for member in removed:
             try:
@@ -1238,13 +1277,39 @@ async def takeover_aircraft(
     finally:
         cache.invalidate("upstream:v3:schedules")
         cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+    return aircraft, schedule.id
+
+
+@router.post(
+    "/aircraft/{registration_or_id}/takeover",
+    response_model=ClaimAircraftResponse,
+    summary="Take Over A Stopped Flight",
+    description="Replace the crew of a flight stopped in the air (requires write scope).",
+)
+async def takeover_aircraft(
+    registration_or_id: str,
+    body: TakeoverAircraftRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_scope("write"))],
+    cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
+    provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    monitors: Annotated[MonitorsRepository, Depends(get_monitors_repository)],
+) -> ClaimAircraftResponse:
+    """Hand a stopped flight to another pilot."""
+    aircraft, schedule_id = await swap_stopped_crew(
+        provider, cache, registration_or_id, body.pilot_if_user_id
+    )
+    if settings.monitor_enabled:
+        with _keep_going("takeover", schedule_id):
+            await monitors.claim_stopped(schedule_id, body.pilot_if_user_id)
 
     return ClaimAircraftResponse(
         success=True,
         data=ClaimAircraftData(
             aircraft_id=aircraft.aircraft_id,
             registration=aircraft.registration,
-            schedule_id=schedule.id,
+            schedule_id=schedule_id,
             assigned_pilot_if_user_id=body.pilot_if_user_id,
             status="TAKEN_OVER",
         ),
@@ -1325,6 +1390,8 @@ async def release_aircraft(
     _caller: Annotated[CallerContext, Depends(require_scope("write"))],
     cache: Annotated[AsyncTTLCache, Depends(get_app_cache)],
     provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    monitors: Annotated[MonitorsRepository, Depends(get_monitors_repository)],
 ) -> ReleaseAircraftResponse:
     """Release an active aircraft claim by removing the crew assignment from IF v3."""
     aircraft = await provider.resolve_aircraft(registration_or_id)
@@ -1364,6 +1431,10 @@ async def release_aircraft(
     await provider.remove_crew(schedule_id, pilot_id)
     cache.invalidate("upstream:v3:schedules")
     cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+    if settings.monitor_enabled and crew_ids == {pilot_id}:
+        with _keep_going("release", schedule_id):
+            await monitors.move(schedule_id, MonitorLifecycle.UNASSIGNED, allowed=OPEN)
 
     return ReleaseAircraftResponse(
         success=True,
@@ -1408,7 +1479,7 @@ async def get_fleet_events(
 ) -> FleetEventsResponse:
     """Return recorded fleet state-transition events ordered newest-first."""
     ttl = max(MIN_LIVE_FLIGHTS_TTL_SECONDS, float(settings.cache_ttl_flights))
-    tracked_fetcher = _wrap_tracked_fetcher(request, fleet_fetcher)
+    tracked_fetcher = wrap_tracked_fetcher(request, fleet_fetcher)
     _get_fleet_warmer(request, clock).record_activity(
         cache=cache,
         fetcher=tracked_fetcher,
@@ -1429,7 +1500,7 @@ async def get_fleet_events(
 class FleetSchedulesProvider(Protocol):
     """Provider interface for fetching organization schedules and roster."""
 
-    async def list_schedules(self) -> list[dict[str, Any]]: ...
+    async def list_schedules(self, *, strict: bool = False) -> list[dict[str, Any]]: ...
 
     async def list_roster(self) -> list[dict[str, Any]]: ...
 
@@ -1474,8 +1545,10 @@ class _DefaultFleetSchedulesProvider:
         ) as if_client:
             return await fn(if_client)
 
-    async def list_schedules(self) -> list[dict[str, Any]]:
-        return await self._run_with_client(lambda client: client.list_organization_schedules())
+    async def list_schedules(self, *, strict: bool = False) -> list[dict[str, Any]]:
+        return await self._run_with_client(
+            lambda client: client.list_organization_schedules(strict=strict)
+        )
 
     async def list_roster(self) -> list[dict[str, Any]]:
         return await self._run_with_client(lambda client: client.list_organization_aircraft())
@@ -1527,7 +1600,7 @@ def _extract_schedule_opt_datetime(record: dict[str, Any], *keys: str) -> dateti
     return None
 
 
-def _build_organization_schedule_items(
+def build_organization_schedule_items(
     schedules_list: list[dict[str, Any]],
     roster_list: list[dict[str, Any]],
     *,
@@ -1675,7 +1748,7 @@ async def get_fleet_schedules(
             )
         aircraft_id_filter = resolved_id
 
-    items = _build_organization_schedule_items(
+    items = build_organization_schedule_items(
         schedules_res.value,
         roster_res.value,
         aircraft_id_filter=aircraft_id_filter,
@@ -1729,7 +1802,7 @@ async def get_aircraft_schedules(
         provider.list_schedules,
         ttl=max(60.0, float(settings.cache_ttl_schedules)),
     )
-    items = _build_organization_schedule_items(
+    items = build_organization_schedule_items(
         schedules_res.value,
         roster_res.value,
         aircraft_id_filter=aircraft_id,

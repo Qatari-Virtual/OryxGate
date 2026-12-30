@@ -172,6 +172,7 @@ class MonitorsRepository:
         *,
         allowed: Sequence[MonitorLifecycle],
         timer_started_at: datetime | None = None,
+        now: datetime | None = None,
     ) -> bool:
         """Change the lifecycle if it is one of ``allowed``. False when something else came first.
 
@@ -180,7 +181,7 @@ class MonitorsRepository:
         same_timer = " AND timer_started_at = %s" if timer_started_at is not None else ""
         params: list[Any] = [
             to.value,
-            _sql_time(utc_now()),
+            _sql_time(now or utc_now()),
             schedule_id,
             *(state.value for state in allowed),
         ]

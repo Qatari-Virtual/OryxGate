@@ -19,6 +19,7 @@ from starlette.routing import Host
 from app import __version__
 from app.api.dev import router as dev_router
 from app.api.v1 import v1_router
+from app.api.v1.monitor_source import build_monitor_worker
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers, unhandled_exception_handler
 from app.identity.main import create_identity_app
@@ -97,10 +98,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if not hasattr(app.state, "start_time") or app.state.start_time is None:
         app.state.start_time = time.monotonic()
     settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+    settings = settings_provider()
     if not isinstance(getattr(app.state, "db", None), DatabaseManager):
-        app.state.db = DatabaseManager(settings_provider())
+        app.state.db = DatabaseManager(settings)
     saver = asyncio.create_task(save_request_history(app))
+    monitor_worker = build_monitor_worker(app, settings) if settings.monitor_enabled else None
+    if monitor_worker is not None:
+        monitor_worker.start()
     yield
+    if monitor_worker is not None:
+        await monitor_worker.stop()
     saver.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await saver
