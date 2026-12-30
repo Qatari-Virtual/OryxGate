@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Any, Protocol
 
+import orjson
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import status as http_status
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -850,7 +851,27 @@ def _record_is_timeless(record: dict[str, Any]) -> bool:
     return departure is None and arrival is None
 
 
-_IN_FLIGHT_SCHEDULE_STATUSES = frozenset({"InFlight", "Diverted"})
+def _existing_flight_plan(record: dict[str, Any]) -> Any:
+    """Return the schedule's stored flightPlan for resending on update.
+
+    Infinite Flight stores the plan as a JSON string; parse it back to the
+    object the update body expects. A plain route string is sent as-is, and a
+    missing plan returns None (nothing is sent).
+    """
+    raw = record.get("flightPlan")
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            return orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            return raw
+    return raw
+
+
+_IN_FLIGHT_SCHEDULE_STATUSES = frozenset(
+    {"InFlight", "Diverted", "TaxiingToRunway", "TaxiingToParking"}
+)
 
 
 def _schedule_failure_detail(exc: BaseException) -> str:
@@ -884,8 +905,13 @@ def _require_valid_times(
     departure: datetime | None,
     arrival: datetime | None,
 ) -> None:
-    """A timed leg needs both times, and arrival must be strictly after departure."""
+    """A timeless leg carries no times; a timed leg needs both, arrival strictly after."""
     if is_timeless:
+        if departure is not None or arrival is not None:
+            raise ValueError(
+                "scheduled_departure_utc and scheduled_arrival_utc cannot be set "
+                "when is_timeless is true"
+            )
         return
     if departure is None or arrival is None:
         raise ValueError(
@@ -1103,8 +1129,10 @@ class UpdateScheduleRequest(BaseModel):
     """Request body for PUT /api/v1/fleet/schedules/{schedule_id} (#107).
 
     Same body as create; `flight_type`, `is_timeless`, and `briefing` keep their
-    current values when omitted. Making the leg timed (`is_timeless: false`)
-    requires both times.
+    current values when omitted. Times are validated against the leg's merged
+    values in the endpoint: making the leg timed (`is_timeless: false`)
+    requires both times (the other one can be inherited from the leg), and a
+    leg that stays timeless cannot carry times.
     """
 
     callsign: str = Field(..., min_length=1, max_length=32)
@@ -1124,12 +1152,6 @@ class UpdateScheduleRequest(BaseModel):
         if v is None or v == "":
             return None
         return normalize_utc_datetime(v)
-
-    @model_validator(mode="after")
-    def _validate_times(self) -> "UpdateScheduleRequest":
-        if self.is_timeless is False:
-            _require_valid_times(False, self.scheduled_departure_utc, self.scheduled_arrival_utc)
-        return self
 
 
 class UpdateScheduleData(BaseModel):
@@ -1209,6 +1231,7 @@ class FleetClaimProvider(Protocol):
         briefing: str | None = None,
         scheduled_departure_utc: datetime | None = None,
         scheduled_arrival_utc: datetime | None = None,
+        flight_plan: Any | None = None,
     ) -> dict[str, Any]: ...
 
     async def delete_schedule(self, schedule_id: str) -> bool: ...
@@ -1358,6 +1381,7 @@ class _DefaultFleetClaimProvider:
         briefing: str | None = None,
         scheduled_departure_utc: datetime | None = None,
         scheduled_arrival_utc: datetime | None = None,
+        flight_plan: Any | None = None,
     ) -> dict[str, Any]:
         async def _op(if_client: IFLiveClient) -> dict[str, Any]:
             return await if_client.update_aircraft_schedule(
@@ -1370,6 +1394,7 @@ class _DefaultFleetClaimProvider:
                 briefing=briefing,
                 scheduled_departure_utc=scheduled_departure_utc,
                 scheduled_arrival_utc=scheduled_arrival_utc,
+                flight_plan=flight_plan,
             )
 
         result: dict[str, Any] = await self._run_with_client(_op)
@@ -1544,35 +1569,38 @@ async def claim_aircraft(
             detail=f"Aircraft '{aircraft.registration}' is already claimed.",
         )
 
-    schedule_id, existing_crew = await _resolve_aircraft_schedule_crew(
-        provider, aircraft, body.schedule_id
-    )
-    if schedule_id and existing_crew:
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail=f"Schedule '{schedule_id}' already has crew assigned.",
+    # Serialize with schedule update/delete/reorder/create on this aircraft so a
+    # leg cannot be changed between reading its crew and assigning to it.
+    async with _get_reorder_lock(request, aircraft.aircraft_id):
+        schedule_id, existing_crew = await _resolve_aircraft_schedule_crew(
+            provider, aircraft, body.schedule_id
         )
-    if not schedule_id:
-        if not (body.callsign and body.origin_icao and body.destination_icao):
+        if schedule_id and existing_crew:
             raise HTTPException(
-                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    "callsign, origin_icao, and destination_icao are required when "
-                    "creating an ad-hoc schedule without schedule_id."
-                ),
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Schedule '{schedule_id}' already has crew assigned.",
             )
-        schedule_id = await provider.create_schedule(
-            aircraft.aircraft_id,
-            callsign=body.callsign,
-            origin_icao=body.origin_icao,
-            destination_icao=body.destination_icao,
-            flight_type=body.flight_type,
-            briefing=body.briefing,
-        )
+        if not schedule_id:
+            if not (body.callsign and body.origin_icao and body.destination_icao):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        "callsign, origin_icao, and destination_icao are required when "
+                        "creating an ad-hoc schedule without schedule_id."
+                    ),
+                )
+            schedule_id = await provider.create_schedule(
+                aircraft.aircraft_id,
+                callsign=body.callsign,
+                origin_icao=body.origin_icao,
+                destination_icao=body.destination_icao,
+                flight_type=body.flight_type,
+                briefing=body.briefing,
+            )
 
-    await provider.assign_crew(schedule_id, body.pilot_if_user_id)
-    cache.invalidate("upstream:v3:schedules")
-    cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+        await provider.assign_crew(schedule_id, body.pilot_if_user_id)
+        cache.invalidate("upstream:v3:schedules")
+        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
 
     return ClaimAircraftResponse(
         success=True,
@@ -1622,29 +1650,34 @@ async def takeover_aircraft(
     if schedule is None or schedule.id is None or flying not in ("inflight", "diverted"):
         raise conflict(f"Aircraft '{aircraft.registration}' has no flight in progress.")
 
-    crew = await provider.get_schedule_crew(aircraft.aircraft_id, schedule.id)
-    crew = crew if crew is not None else {member.user_id for member in schedule.crew}
-    # A crew without the last pilot means someone already took the flight over.
-    if crew and aircraft.pilot is not None and aircraft.pilot.user_id not in crew:
-        raise conflict(f"Flight on '{aircraft.registration}' was already taken over.")
+    # Serialize with claim and schedule update/delete on this aircraft so the
+    # crew cannot change between reading it and replacing it.
+    async with _get_reorder_lock(request, aircraft.aircraft_id):
+        crew = await provider.get_schedule_crew(aircraft.aircraft_id, schedule.id)
+        crew = crew if crew is not None else {member.user_id for member in schedule.crew}
+        # A crew without the last pilot means someone already took the flight over.
+        if crew and aircraft.pilot is not None and aircraft.pilot.user_id not in crew:
+            raise conflict(f"Flight on '{aircraft.registration}' was already taken over.")
 
-    removed: list[str] = []
-    try:
-        for member in sorted(crew - {body.pilot_if_user_id}):
-            await provider.remove_crew(schedule.id, member)
-            removed.append(member)
-        if body.pilot_if_user_id not in crew:
-            await provider.assign_crew(schedule.id, body.pilot_if_user_id)
-    except Exception:
-        for member in removed:
-            try:
-                await provider.assign_crew(schedule.id, member)
-            except Exception:
-                logger.exception("Could not restore crew %s on schedule %s", member, schedule.id)
-        raise
-    finally:
-        cache.invalidate("upstream:v3:schedules")
-        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+        removed: list[str] = []
+        try:
+            for member in sorted(crew - {body.pilot_if_user_id}):
+                await provider.remove_crew(schedule.id, member)
+                removed.append(member)
+            if body.pilot_if_user_id not in crew:
+                await provider.assign_crew(schedule.id, body.pilot_if_user_id)
+        except Exception:
+            for member in removed:
+                try:
+                    await provider.assign_crew(schedule.id, member)
+                except Exception:
+                    logger.exception(
+                        "Could not restore crew %s on schedule %s", member, schedule.id
+                    )
+            raise
+        finally:
+            cache.invalidate("upstream:v3:schedules")
+            cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
 
     return ClaimAircraftResponse(
         success=True,
@@ -1719,58 +1752,19 @@ async def reorder_aircraft_schedules(
     )
 
 
-async def _create_schedule_leg(
-    provider: FleetClaimProvider,
-    aircraft: LiveAircraftState,
+def _leg_result(
     leg: ScheduleLegRequest,
     *,
     index: int,
+    status: str,
+    schedule_id: str | None = None,
+    moved: bool = False,
+    detail: str | None = None,
 ) -> CreatedScheduleLegResult:
-    """Create one leg: create, reorder below the assigned block, then assign crew.
-
-    When the reorder or a crew assignment fails after creation, the freshly
-    created schedule is deleted again so no orphan remains (#102 rollback safety).
-    """
-    schedule_id = await provider.create_schedule(
-        aircraft.aircraft_id,
-        callsign=leg.callsign,
-        origin_icao=leg.origin_icao,
-        destination_icao=leg.destination_icao,
-        flight_type=leg.flight_type,
-        is_timeless=leg.is_timeless,
-        briefing=leg.briefing,
-        scheduled_departure_utc=leg.scheduled_departure_utc,
-        scheduled_arrival_utc=leg.scheduled_arrival_utc,
-    )
-    moved = False
-    try:
-        if leg.move_to_top:
-            try:
-                reorder = await reorder_schedules(provider, aircraft.aircraft_id, [schedule_id])
-            except ReorderError as exc:
-                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-            moved = reorder.moved
-        for member in leg.crew:
-            await provider.assign_crew(schedule_id, member.pilot_if_user_id, role=member.role)
-    except Exception as exc:
-        logger.warning(
-            "Rolling back newly created schedule %s on aircraft %s after failure: %s",
-            schedule_id,
-            aircraft.registration,
-            exc,
-        )
-        try:
-            await provider.delete_schedule(schedule_id)
-        except Exception:
-            logger.exception(
-                "Could not roll back schedule %s on aircraft %s; an orphan may remain",
-                schedule_id,
-                aircraft.registration,
-            )
-        raise
+    """Build one per-leg create result echoing the request."""
     return CreatedScheduleLegResult(
         index=index,
-        status="created",
+        status=status,
         schedule_id=schedule_id,
         callsign=leg.callsign,
         flight_type=leg.flight_type,
@@ -1780,9 +1774,166 @@ async def _create_schedule_leg(
         crew=[
             ScheduleCrewAssignmentData(pilot_if_user_id=member.pilot_if_user_id, role=member.role)
             for member in leg.crew
-        ],
+        ]
+        if status == "created"
+        else [],
         moved=moved,
+        detail=detail,
     )
+
+
+async def _rollback_created_schedule(
+    provider: FleetClaimProvider,
+    aircraft: LiveAircraftState,
+    schedule_id: str,
+) -> None:
+    """Delete a schedule this request just created; log an orphan when the delete is refused."""
+    rolled_back = False
+    try:
+        rolled_back = await provider.delete_schedule(schedule_id)
+    except Exception:
+        logger.exception(
+            "Could not roll back schedule %s on aircraft %s",
+            schedule_id,
+            aircraft.registration,
+        )
+    if not rolled_back:
+        logger.error(
+            "Schedule %s on aircraft %s could not be rolled back; "
+            "it remains as an orphan in Infinite Flight",
+            schedule_id,
+            aircraft.registration,
+        )
+
+
+async def _create_schedule_legs(
+    provider: FleetClaimProvider,
+    aircraft: LiveAircraftState,
+    legs: list[ScheduleLegRequest],
+) -> tuple[list[CreatedScheduleLegResult], BaseException | None]:
+    """Create legs in order, reorder the move_to_top ones as one batch, then crew them.
+
+    Every leg is created first; a single reorder call then moves the
+    move_to_top legs, in request order, directly below the assigned block (so
+    several of them keep their order); crew is assigned only after that,
+    because the reorder refuses crewed legs. A leg that was created but cannot
+    be completed is deleted again so no orphan remains (#102 rollback safety);
+    legs that reached their requested state are kept. Returns one result per
+    attempted leg, in order, plus the first failure, if any.
+    """
+    failure: BaseException | None = None
+    pending: list[tuple[int, ScheduleLegRequest, str]] = []
+    attempted = 0  # legs whose creation was attempted (successfully or not)
+
+    # Stage A: create every leg in request order, stopping at the first failure.
+    for index, leg in enumerate(legs):
+        attempted = index + 1
+        try:
+            schedule_id = await provider.create_schedule(
+                aircraft.aircraft_id,
+                callsign=leg.callsign,
+                origin_icao=leg.origin_icao,
+                destination_icao=leg.destination_icao,
+                flight_type=leg.flight_type,
+                is_timeless=leg.is_timeless,
+                briefing=leg.briefing,
+                scheduled_departure_utc=leg.scheduled_departure_utc,
+                scheduled_arrival_utc=leg.scheduled_arrival_utc,
+            )
+        except Exception as exc:
+            failure = exc
+            break
+        pending.append((index, leg, schedule_id))
+
+    # Legs that need neither a move nor crew are complete as created.
+    complete: set[int] = {i for i, leg, _sid in pending if not leg.move_to_top and not leg.crew}
+    moved = False
+    batch_broken = False
+    error_index: int | None = None
+    error_detail: str | None = None
+
+    # Stage B: one reorder call with the move_to_top ids in request order.
+    move_ids = [schedule_id for _i, leg, schedule_id in pending if leg.move_to_top]
+    if move_ids:
+        batch_error: BaseException | None = None
+        try:
+            reorder = await reorder_schedules(provider, aircraft.aircraft_id, move_ids)
+        except ReorderError as exc:
+            batch_error = HTTPException(status_code=exc.status_code, detail=exc.detail)
+        except Exception as exc:
+            batch_error = exc
+        else:
+            moved = reorder.moved
+            complete.update(i for i, leg, _sid in pending if leg.move_to_top)
+        if batch_error is not None:
+            batch_broken = True
+            if failure is None:
+                failure = batch_error
+            # The first leg the batch could not complete carries the batch error.
+            error_index = next(
+                (i for i, leg, _sid in pending if i not in complete and leg.move_to_top), None
+            )
+            error_detail = _schedule_failure_detail(batch_error)
+
+    # Stage C: assign crew for each leg that has any, in request order.
+    if not batch_broken:
+        for index, leg, schedule_id in pending:
+            if not leg.crew:
+                continue
+            try:
+                for member in leg.crew:
+                    await provider.assign_crew(
+                        schedule_id, member.pilot_if_user_id, role=member.role
+                    )
+            except Exception as exc:
+                batch_broken = True
+                error_index = index
+                error_detail = _schedule_failure_detail(exc)
+                if failure is None:
+                    failure = exc
+                break
+            complete.add(index)
+
+    # Rollback: delete every created leg that did not reach its requested state.
+    for index, _leg, schedule_id in pending:
+        if index in complete:
+            continue
+        if failure is not None or batch_broken:
+            await _rollback_created_schedule(provider, aircraft, schedule_id)
+
+    # Build one result per attempted leg, in request order.
+    results: list[CreatedScheduleLegResult] = []
+    for index in range(attempted):
+        leg = legs[index]
+        entry = next(((i, entry_leg, sid) for (i, entry_leg, sid) in pending if i == index), None)
+        if entry is None:
+            # This leg's creation failed; later legs were never attempted.
+            detail = _schedule_failure_detail(failure) if failure is not None else None
+            results.append(_leg_result(leg, index=index, status="failed", detail=detail))
+            continue
+        _i, _leg, schedule_id = entry
+        if index in complete:
+            results.append(
+                _leg_result(
+                    leg,
+                    index=index,
+                    status="created",
+                    schedule_id=schedule_id,
+                    moved=moved if leg.move_to_top else False,
+                )
+            )
+        elif index == error_index:
+            results.append(_leg_result(leg, index=index, status="failed", detail=error_detail))
+        else:
+            results.append(
+                _leg_result(
+                    leg,
+                    index=index,
+                    status="failed",
+                    detail="Rolled back: an earlier leg failed.",
+                )
+            )
+    return results, failure
 
 
 @router.post(
@@ -1791,8 +1942,9 @@ async def _create_schedule_leg(
     summary="Create Aircraft Schedules",
     description=(
         "Create one leg (flat body) or an ordered list of legs (`legs`) on an aircraft, "
-        "decoupled from claim. Optional crew and move_to_top; rolls back the created "
-        "schedule when a later step fails (requires write scope)."
+        "decoupled from claim. All legs are created first, then the move_to_top ones are "
+        "reordered below the assigned block as one batch, then crew is assigned; legs that "
+        "cannot be completed are rolled back (requires write scope)."
     ),
 )
 async def create_aircraft_schedules(
@@ -1811,30 +1963,11 @@ async def create_aircraft_schedules(
             detail=f"Aircraft '{registration_or_id}' was not found in the organization fleet.",
         )
 
-    results: list[CreatedScheduleLegResult] = []
-    failure: BaseException | None = None
     async with _get_reorder_lock(request, aircraft.aircraft_id):
         try:
-            for index, leg in enumerate(body.effective_legs()):
-                try:
-                    results.append(await _create_schedule_leg(provider, aircraft, leg, index=index))
-                except Exception as exc:  # reported per leg below (or re-raised for flat)
-                    failure = exc
-                    results.append(
-                        CreatedScheduleLegResult(
-                            index=index,
-                            status="failed",
-                            callsign=leg.callsign,
-                            flight_type=leg.flight_type,
-                            is_timeless=leg.is_timeless,
-                            scheduled_departure_utc=leg.scheduled_departure_utc,
-                            scheduled_arrival_utc=leg.scheduled_arrival_utc,
-                            crew=[],
-                            moved=False,
-                            detail=_schedule_failure_detail(exc),
-                        )
-                    )
-                    break  # stop at the first failure; earlier legs are kept
+            results, failure = await _create_schedule_legs(
+                provider, aircraft, body.effective_legs()
+            )
         finally:
             cache.invalidate("upstream:v3:schedules")
             cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
@@ -1852,7 +1985,7 @@ async def create_aircraft_schedules(
                 aircraft_id=aircraft.aircraft_id,
                 registration=aircraft.registration,
                 schedule_id=created.schedule_id or "",
-                flight_type=created.flight_type or 1,
+                flight_type=created.flight_type if created.flight_type is not None else 1,
                 is_timeless=created.is_timeless if created.is_timeless is not None else True,
                 scheduled_departure_utc=created.scheduled_departure_utc,
                 scheduled_arrival_utc=created.scheduled_arrival_utc,
@@ -1903,68 +2036,98 @@ async def update_fleet_schedule(
     provider: Annotated[FleetClaimProvider, Depends(get_fleet_claim_provider)],
 ) -> UpdateScheduleResponse:
     """Update an open leg; refuse crewed or in-flight legs like delete."""
+    # Read once to find the owning aircraft, then take its lock and re-read:
+    # a leg claimed between the two reads is seen before anything is written.
     record = await _find_open_schedule(provider, schedule_id)
     if record is None:
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Schedule '{schedule_id}' was not found among the open organization schedules.",
         )
-    if extract_schedule_crew(record):
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail=(
-                f"Schedule '{schedule_id}' has crew assigned; "
-                "update it through claim/release instead."
-            ),
-        )
-    if normalize_schedule_status(record) in _IN_FLIGHT_SCHEDULE_STATUSES:
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail=f"Schedule '{schedule_id}' is in flight and cannot be updated.",
-        )
-
-    is_timeless = body.is_timeless if body.is_timeless is not None else _record_is_timeless(record)
-    if is_timeless:
-        departure: datetime | None = None
-        arrival: datetime | None = None
-    else:
-        departure = (
-            body.scheduled_departure_utc
-            if body.scheduled_departure_utc is not None
-            else _schedule_time_or_none(record.get("scheduledDepartureUtc"))
-        )
-        arrival = (
-            body.scheduled_arrival_utc
-            if body.scheduled_arrival_utc is not None
-            else _schedule_time_or_none(record.get("scheduledArrivalUtc"))
-        )
-        if departure is None or arrival is None:
+    aircraft_id = _extract_schedule_opt_str(record, "aircraftId", "aircraft_id")
+    async with _get_reorder_lock(request, aircraft_id or schedule_id):
+        record = await _find_open_schedule(provider, schedule_id)
+        if record is None:
             raise HTTPException(
-                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=http_status.HTTP_404_NOT_FOUND,
                 detail=(
-                    "scheduled_departure_utc and scheduled_arrival_utc are required "
-                    "when the leg is timed."
+                    f"Schedule '{schedule_id}' was not found among the open organization schedules."
                 ),
             )
+        if extract_schedule_crew(record):
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Schedule '{schedule_id}' has crew assigned; "
+                    "update it through claim/release instead."
+                ),
+            )
+        if normalize_schedule_status(record) in _IN_FLIGHT_SCHEDULE_STATUSES:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Schedule '{schedule_id}' is in flight and cannot be updated.",
+            )
 
-    record_briefing = record.get("briefing")
-    updated = await provider.update_schedule(
-        schedule_id,
-        callsign=body.callsign,
-        origin_icao=body.origin_icao,
-        destination_icao=body.destination_icao,
-        flight_type=(
-            body.flight_type if body.flight_type is not None else int(record.get("flightType") or 1)
-        ),
-        is_timeless=is_timeless,
-        briefing=body.briefing
-        if body.briefing is not None
-        else (record_briefing if isinstance(record_briefing, str) else None),
-        scheduled_departure_utc=departure,
-        scheduled_arrival_utc=arrival,
-    )
-    cache.invalidate("upstream:v3:schedules")
-    cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+        is_timeless = (
+            body.is_timeless if body.is_timeless is not None else _record_is_timeless(record)
+        )
+        departure: datetime | None = None
+        arrival: datetime | None = None
+        if is_timeless:
+            if body.scheduled_departure_utc is not None or body.scheduled_arrival_utc is not None:
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        "scheduled_departure_utc and scheduled_arrival_utc cannot be set "
+                        "while the leg is timeless; send is_timeless: false with both times."
+                    ),
+                )
+        else:
+            departure = (
+                body.scheduled_departure_utc
+                if body.scheduled_departure_utc is not None
+                else _schedule_time_or_none(record.get("scheduledDepartureUtc"))
+            )
+            arrival = (
+                body.scheduled_arrival_utc
+                if body.scheduled_arrival_utc is not None
+                else _schedule_time_or_none(record.get("scheduledArrivalUtc"))
+            )
+            try:
+                _require_valid_times(False, departure, arrival)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+
+        record_briefing = record.get("briefing")
+        record_flight_type = record.get("flightType")
+        updated = await provider.update_schedule(
+            schedule_id,
+            callsign=body.callsign,
+            origin_icao=body.origin_icao,
+            destination_icao=body.destination_icao,
+            flight_type=(
+                body.flight_type
+                if body.flight_type is not None
+                else (
+                    record_flight_type
+                    if isinstance(record_flight_type, int)
+                    and not isinstance(record_flight_type, bool)
+                    else 1
+                )
+            ),
+            is_timeless=is_timeless,
+            briefing=body.briefing
+            if body.briefing is not None
+            else (record_briefing if isinstance(record_briefing, str) else None),
+            scheduled_departure_utc=departure,
+            scheduled_arrival_utc=arrival,
+            flight_plan=_existing_flight_plan(record),
+        )
+        cache.invalidate("upstream:v3:schedules")
+        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
 
     return UpdateScheduleResponse(
         data=UpdateScheduleData(
@@ -1976,7 +2139,10 @@ async def update_fleet_schedule(
                 updated, "destinationIcao", "destination_icao", "destination"
             ),
             flight_type=(
-                int(updated["flightType"]) if isinstance(updated.get("flightType"), int) else None
+                int(updated["flightType"])
+                if isinstance(updated.get("flightType"), int)
+                and not isinstance(updated.get("flightType"), bool)
+                else None
             ),
             is_timeless=(
                 bool(updated["isTimeless"]) if isinstance(updated.get("isTimeless"), bool) else None
@@ -2019,50 +2185,62 @@ async def delete_fleet_schedule(
             detail="Admin scope is required to force-delete a crewed or in-flight schedule.",
         )
 
+    # Read once to find the owning aircraft, then take its lock and re-read:
+    # a leg claimed between the two reads is refused before anything is deleted.
     record = await _find_open_schedule(provider, schedule_id)
     if record is None:
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"Schedule '{schedule_id}' was not found among the open organization schedules.",
         )
-    if extract_schedule_crew(record):
-        if not force:
+    aircraft_id = _extract_schedule_opt_str(record, "aircraftId", "aircraft_id")
+    async with _get_reorder_lock(request, aircraft_id or schedule_id):
+        record = await _find_open_schedule(provider, schedule_id)
+        if record is None:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Schedule '{schedule_id}' was not found among the open organization schedules."
+                ),
+            )
+        if extract_schedule_crew(record):
+            if not force:
+                raise HTTPException(
+                    status_code=http_status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Schedule '{schedule_id}' has crew assigned; "
+                        "pass force=true (admin scope) to delete it anyway."
+                    ),
+                )
+        elif normalize_schedule_status(record) in _IN_FLIGHT_SCHEDULE_STATUSES and not force:
             raise HTTPException(
                 status_code=http_status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Schedule '{schedule_id}' has crew assigned; "
+                    f"Schedule '{schedule_id}' is in flight; "
                     "pass force=true (admin scope) to delete it anyway."
                 ),
             )
-    elif normalize_schedule_status(record) in _IN_FLIGHT_SCHEDULE_STATUSES and not force:
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail=(
-                f"Schedule '{schedule_id}' is in flight; "
-                "pass force=true (admin scope) to delete it anyway."
+
+        deleted = await provider.delete_schedule(schedule_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=http_status.HTTP_502_BAD_GATEWAY,
+                detail="Infinite Flight did not delete the schedule.",
+            )
+        cache.invalidate("upstream:v3:schedules")
+        cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
+
+        return DeleteScheduleResponse(
+            data=DeleteScheduleData(
+                schedule_id=schedule_id,
+                aircraft_id=_extract_schedule_opt_str(record, "aircraftId", "aircraft_id"),
+                deleted=True,
+            ),
+            meta=ResponseMeta(
+                timestamp=current_iso_timestamp(),
+                request_id=get_request_id(request),
             ),
         )
-
-    deleted = await provider.delete_schedule(schedule_id)
-    if not deleted:
-        raise HTTPException(
-            status_code=http_status.HTTP_502_BAD_GATEWAY,
-            detail="Infinite Flight did not delete the schedule.",
-        )
-    cache.invalidate("upstream:v3:schedules")
-    cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
-
-    return DeleteScheduleResponse(
-        data=DeleteScheduleData(
-            schedule_id=schedule_id,
-            aircraft_id=_extract_schedule_opt_str(record, "aircraftId", "aircraft_id"),
-            deleted=True,
-        ),
-        meta=ResponseMeta(
-            timestamp=current_iso_timestamp(),
-            request_id=get_request_id(request),
-        ),
-    )
 
 
 @router.post(

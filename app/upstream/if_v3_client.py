@@ -544,8 +544,13 @@ class IFLiveClient:
         briefing: str | None = None,
         scheduled_departure_utc: datetime | str | None = None,
         scheduled_arrival_utc: datetime | str | None = None,
+        flight_plan: Any | None = None,
     ) -> dict[str, Any]:
-        """Update a schedule via PUT /live/schedules/{scheduleId} (same body as create)."""
+        """Update a schedule via PUT /live/schedules/{scheduleId} (same body as create).
+
+        `flight_plan` resends the schedule's stored plan (parsed from the read)
+        so Infinite Flight does not wipe it; it is omitted when None.
+        """
         payload = await self._request(
             "PUT",
             f"/live/schedules/{schedule_id}",
@@ -558,6 +563,7 @@ class IFLiveClient:
                 briefing=briefing,
                 scheduled_departure_utc=scheduled_departure_utc,
                 scheduled_arrival_utc=scheduled_arrival_utc,
+                flight_plan=flight_plan,
             ),
             retry_on_ambiguous=False,
         )
@@ -583,6 +589,7 @@ class IFLiveClient:
         briefing: str | None,
         scheduled_departure_utc: datetime | str | None,
         scheduled_arrival_utc: datetime | str | None,
+        flight_plan: Any | None = None,
     ) -> dict[str, Any]:
         """Build an IF v3 ScheduleRequest body from gateway-side parameters."""
         body: dict[str, Any] = {
@@ -594,6 +601,8 @@ class IFLiveClient:
         }
         if briefing:
             body["briefing"] = briefing
+        if flight_plan is not None:
+            body["flightPlan"] = flight_plan
         if not is_timeless:
             departure = IFLiveClient._format_if_utc(scheduled_departure_utc)
             arrival = IFLiveClient._format_if_utc(scheduled_arrival_utc)

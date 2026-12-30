@@ -911,6 +911,29 @@ async def test_update_aircraft_schedule_puts_the_same_body_as_create() -> None:
 
 
 @respx.mock
+async def test_update_aircraft_schedule_resends_flight_plan() -> None:
+    """PUT resends the schedule's stored flightPlan so Infinite Flight keeps it."""
+    route = respx.put(f"{V3_BASE}/live/schedules/sched-9").mock(
+        return_value=httpx.Response(200, json={"errorCode": 0, "result": {"id": "sched-9"}})
+    )
+    manager = TokenManager(FakeTokenModel([_admin_row(1, "tok")]))  # type: ignore[arg-type]
+    plan = {"flightPlanItems": [{"name": "KLAX", "identifier": "KLAX"}]}
+
+    async with IFLiveClient(manager, organization_id=ORG_ID) as client:
+        updated = await client.update_aircraft_schedule(
+            "sched-9",
+            callsign="PJX421",
+            origin_icao="KLAX",
+            destination_icao="KJFK",
+            is_timeless=True,
+            flight_plan=plan,
+        )
+
+    assert updated == {"id": "sched-9"}
+    assert orjson.loads(route.calls.last.request.content)["flightPlan"] == plan
+
+
+@respx.mock
 async def test_delete_aircraft_schedule_returns_true() -> None:
     """DELETE /live/schedules/{id} returns the boolean result."""
     route = respx.delete(f"{V3_BASE}/live/schedules/sched-9").mock(

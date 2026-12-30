@@ -1,6 +1,9 @@
 """End-to-end tests for Sprint 5 Fleet REST endpoints (TASK-5.1)."""
 
+import asyncio
+import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1683,6 +1686,14 @@ def get_app_cache_of(app: FastAPI) -> Any:
     return get_app_cache(request, time.monotonic)
 
 
+def get_reorder_lock_of(app: FastAPI, aircraft_id: str) -> asyncio.Lock:
+    """The per-aircraft lock the app's fleet mutations use."""
+    from app.api.v1.fleet import _get_reorder_lock
+
+    request = type("R", (), {"app": app})()
+    return _get_reorder_lock(request, aircraft_id)
+
+
 class TestFleetRefresh:
     """POST /api/v1/fleet/refresh drops the cached live data for a `write` caller."""
 
@@ -1794,6 +1805,8 @@ class FakeScheduleWriteProvider:
         fail_reorder: bool = False,
         fail_assign_pilots: set[str] | None = None,
         delete_result: bool = True,
+        on_list_call: Callable[["FakeScheduleWriteProvider"], None] | None = None,
+        on_list_call_at: int = 1,
     ) -> None:
         self.aircraft = aircraft if aircraft is not None else _sample_snapshot().aircraft[2]
         self.org_schedules: list[dict[str, Any]] = [dict(s) for s in (org_schedules or [])]
@@ -1801,6 +1814,10 @@ class FakeScheduleWriteProvider:
         self.fail_reorder = fail_reorder
         self.fail_assign_pilots = fail_assign_pilots or set()
         self.delete_result = delete_result
+        # Runs after the Nth list_schedules call returns its rows, simulating a
+        # concurrent claim between the gateway's two reads.
+        self.on_list_call = on_list_call
+        self.on_list_call_at = on_list_call_at
         self.create_calls: list[dict[str, Any]] = []
         self.assign_calls: list[tuple[str, str, int]] = []
         self.update_calls: list[dict[str, Any]] = []
@@ -1896,7 +1913,10 @@ class FakeScheduleWriteProvider:
     async def list_schedules(self) -> list[dict[str, Any]]:
         self.list_calls += 1
         # Sequence follows the list order, the way Infinite Flight keeps it.
-        return [dict(s, sequence=i) for i, s in enumerate(self.org_schedules)]
+        rows = [dict(s, sequence=i) for i, s in enumerate(self.org_schedules)]
+        if self.on_list_call is not None and self.list_calls == self.on_list_call_at:
+            self.on_list_call(self)
+        return rows
 
     async def move_schedule(self, aircraft_id: str, schedule_id: str, after_id: str | None) -> bool:
         self.move_calls.append((aircraft_id, schedule_id, after_id))
@@ -1925,6 +1945,7 @@ class FakeScheduleWriteProvider:
         briefing: str | None = None,
         scheduled_departure_utc: Any = None,
         scheduled_arrival_utc: Any = None,
+        flight_plan: Any = None,
     ) -> dict[str, Any]:
         self.update_calls.append(
             {
@@ -1936,6 +1957,7 @@ class FakeScheduleWriteProvider:
                 "briefing": briefing,
                 "scheduled_departure_utc": scheduled_departure_utc,
                 "scheduled_arrival_utc": scheduled_arrival_utc,
+                "flight_plan": flight_plan,
             }
         )
         record = next(s for s in self.org_schedules if s.get("id") == schedule_id)
@@ -2285,6 +2307,26 @@ class TestCreateAircraftSchedulesEndpoint:
                     }
                 ]
             },  # timed leg in legs form without times
+            {
+                "callsign": "QTR1",
+                "origin_icao": "OTHH",
+                "destination_icao": "EGLL",
+                "is_timeless": True,
+                "scheduled_departure_utc": "2026-12-31T18:30:00Z",
+                "scheduled_arrival_utc": "2026-12-31T23:45:00Z",
+            },  # times given for a leg that stays timeless
+            {
+                "legs": [
+                    {
+                        "callsign": "QTR2",
+                        "origin_icao": "OTHH",
+                        "destination_icao": "OMDB",
+                        "is_timeless": True,
+                        "scheduled_departure_utc": "2026-12-31T18:30:00Z",
+                        "scheduled_arrival_utc": "2026-12-31T23:45:00Z",
+                    }
+                ]
+            },  # times given for a legs-form leg that stays timeless
         ],
     )
     async def test_create_validation_errors(
@@ -2472,11 +2514,17 @@ class TestCreateAircraftSchedulesEndpoint:
         assert [s["id"] for s in provider.org_schedules] == ["sched-new-001"]
         assert _caches_dropped(test_app)
 
-    async def test_several_legs_rollback_leg_that_fails_after_creation(
+    async def test_several_legs_rollback_legs_that_cannot_be_completed(
         self,
         test_app: FastAPI,
         async_client: AsyncClient,
     ) -> None:
+        """A failed batch reorder rolls back the legs it could not place; complete legs stay.
+
+        All legs are created first (one batch), so the plain leg QTR202 is
+        created and complete even though QTR201's move_to_top failed; QTR201
+        is deleted again.
+        """
         from app.api.v1.fleet import get_fleet_claim_provider
 
         provider = FakeScheduleWriteProvider(
@@ -2511,12 +2559,203 @@ class TestCreateAircraftSchedulesEndpoint:
         )
         assert resp.status_code == 200
         data = resp.json()["data"]
-        assert data["created_count"] == 0
+        assert data["created_count"] == 1
         assert data["failed_count"] == 1
         assert data["legs"][0]["status"] == "failed"
-        # The failed leg was rolled back; the second leg was never attempted.
+        assert "move" in data["legs"][0]["detail"].lower()
+        assert data["legs"][1]["status"] == "created"
+        assert data["legs"][1]["schedule_id"] == "sched-new-002"
+        # Every leg was created first; only the unplaceable one is deleted again.
+        assert [c["callsign"] for c in provider.create_calls] == ["QTR201", "QTR202"]
         assert provider.delete_calls == ["sched-new-001"]
-        assert [c["callsign"] for c in provider.create_calls] == ["QTR201"]
+        assert [s["id"] for s in provider.org_schedules] == ["s-open", "sched-new-002"]
+
+    async def test_several_move_to_top_legs_keep_their_order_below_the_assigned_block(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """One batch reorder keeps uncrewed [A, B] below the assigned block as A, B (#review 1)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[
+                {
+                    "id": "s-crewed",
+                    "aircraftId": AC_APB_ID,
+                    "callsign": "QRV001",
+                    "status": 1,
+                    "sequence": 0,
+                    "crew": [{"userId": "u-captain"}],
+                },
+                {
+                    "id": "s-open",
+                    "aircraftId": AC_APB_ID,
+                    "callsign": "QRV002",
+                    "status": 1,
+                    "sequence": 1,
+                    "crew": [],
+                },
+            ]
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/schedules",
+            headers=self.WRITE_HEADERS,
+            json={
+                "legs": [
+                    {
+                        "callsign": "QTR201",
+                        "origin_icao": "OTHH",
+                        "destination_icao": "OMDB",
+                        "move_to_top": True,
+                    },
+                    {
+                        "callsign": "QTR202",
+                        "origin_icao": "OMDB",
+                        "destination_icao": "OTHH",
+                        "move_to_top": True,
+                    },
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["created_count"] == 2
+        assert [leg["status"] for leg in data["legs"]] == ["created", "created"]
+        assert [leg["moved"] for leg in data["legs"]] == [True, True]
+        # One reorder call moves A below the assigned block, then B directly
+        # after A, so the queue reads s-crewed, A, B, s-open.
+        assert provider.move_calls == [
+            (AC_APB_ID, "sched-new-001", "s-crewed"),
+            (AC_APB_ID, "sched-new-002", "sched-new-001"),
+        ]
+        assert [s["id"] for s in provider.org_schedules] == [
+            "s-crewed",
+            "sched-new-001",
+            "sched-new-002",
+            "s-open",
+        ]
+        assert provider.assign_calls == []
+        assert provider.delete_calls == []
+
+    async def test_crew_failure_rolls_back_incomplete_legs_and_keeps_completed_ones(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """A crew failure rolls back that leg and the not-yet-crewed ones after it."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(fail_assign_pilots={"pilot-b"})
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/schedules",
+            headers=self.WRITE_HEADERS,
+            json={
+                "legs": [
+                    {
+                        "callsign": "QTR201",
+                        "origin_icao": "OTHH",
+                        "destination_icao": "OMDB",
+                        "crew": [{"pilot_if_user_id": "pilot-a", "role": 0}],
+                    },
+                    {
+                        "callsign": "QTR202",
+                        "origin_icao": "OMDB",
+                        "destination_icao": "OTHH",
+                        "crew": [{"pilot_if_user_id": "pilot-b", "role": 0}],
+                    },
+                    {
+                        "callsign": "QTR203",
+                        "origin_icao": "OTHH",
+                        "destination_icao": "EGLL",
+                        "crew": [{"pilot_if_user_id": "pilot-c", "role": 0}],
+                    },
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert [leg["status"] for leg in data["legs"]] == ["created", "failed", "failed"]
+        assert data["legs"][0]["schedule_id"] == "sched-new-001"
+        assert data["legs"][1]["schedule_id"] is None
+        assert "Infinite Flight" in data["legs"][1]["detail"]
+        assert data["legs"][2]["schedule_id"] is None
+        assert "rolled back" in data["legs"][2]["detail"].lower()
+        # All legs were created; the completed first leg is kept, the rest deleted.
+        assert [c["callsign"] for c in provider.create_calls] == [
+            "QTR201",
+            "QTR202",
+            "QTR203",
+        ]
+        assert provider.assign_calls == [
+            ("sched-new-001", "pilot-a", 0),
+            ("sched-new-002", "pilot-b", 0),
+        ]
+        assert provider.delete_calls == ["sched-new-002", "sched-new-003"]
+        assert [s["id"] for s in provider.org_schedules] == ["sched-new-001"]
+
+    async def test_create_reports_flight_type_zero(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """flight_type 0 (IF 'None') is forwarded and reported, not turned into 1 (#review 7)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider()
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.post(
+            "/api/v1/fleet/aircraft/A7-APB/schedules",
+            headers=self.WRITE_HEADERS,
+            json={
+                "callsign": "QTR101",
+                "origin_icao": "OTHH",
+                "destination_icao": "EGLL",
+                "flight_type": 0,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["flight_type"] == 0
+        assert provider.create_calls[0]["flight_type"] == 0
+
+    async def test_rollback_delete_refusal_logs_an_orphan(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+        caplog: Any,
+    ) -> None:
+        """When the rollback delete is refused, the orphaned leg is logged (#review 6)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(fail_assign_pilots={"pilot-fo"}, delete_result=False)
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        with caplog.at_level(logging.ERROR, logger="oryxgate.api.fleet"):
+            resp = await async_client.post(
+                "/api/v1/fleet/aircraft/A7-APB/schedules",
+                headers=self.WRITE_HEADERS,
+                json={
+                    "callsign": "QTR8102",
+                    "origin_icao": "OTHH",
+                    "destination_icao": "EBLG",
+                    "crew": [
+                        {"pilot_if_user_id": "pilot-captain", "role": 0},
+                        {"pilot_if_user_id": "pilot-fo", "role": 1},
+                    ],
+                },
+            )
+        assert resp.status_code == 502
+        assert provider.delete_calls == ["sched-new-001"]
+        orphan_logs = [
+            record for record in caplog.records if "orphan" in record.getMessage().lower()
+        ]
+        assert orphan_logs, "expected an orphan log record for the refused rollback"
+        assert any("sched-new-001" in record.getMessage() for record in orphan_logs)
 
 
 class TestUpdateAndDeleteScheduleEndpoints:
@@ -2610,6 +2849,7 @@ class TestUpdateAndDeleteScheduleEndpoints:
                 "briefing": "Updated dispatch briefing.",
                 "scheduled_departure_utc": datetime(2026, 12, 31, 18, 30, tzinfo=UTC),
                 "scheduled_arrival_utc": datetime(2026, 12, 31, 23, 45, tzinfo=UTC),
+                "flight_plan": None,
             }
         ]
         assert _caches_dropped(test_app)
@@ -2793,6 +3033,386 @@ class TestUpdateAndDeleteScheduleEndpoints:
         )
         assert resp.status_code == 502
         assert resp.json()["success"] is False
+
+    async def test_update_rereads_the_leg_under_the_aircraft_lock(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """A leg claimed between the read and the write is seen on the re-read (#review 2)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        def claim_the_leg(provider: FakeScheduleWriteProvider) -> None:
+            for sched in provider.org_schedules:
+                if sched["id"] == "sched-1":
+                    sched["crew"] = [{"userId": "someone-else", "role": 0}]
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[self._open_leg()],
+            on_list_call=claim_the_leg,
+            on_list_call_at=1,
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={
+                "callsign": "QTR8103",
+                "origin_icao": "OTHH",
+                "destination_icao": "EBLG",
+            },
+        )
+        assert resp.status_code == 409
+        assert "crew" in resp.json()["error"]["message"]
+        assert provider.list_calls == 2  # read to find the aircraft, re-read under the lock
+        assert provider.update_calls == []
+
+    async def test_delete_rereads_the_leg_under_the_aircraft_lock(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """A leg claimed between the read and the delete is refused (#review 2)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        def claim_the_leg(provider: FakeScheduleWriteProvider) -> None:
+            for sched in provider.org_schedules:
+                if sched["id"] == "sched-1":
+                    sched["crew"] = [{"userId": "someone-else", "role": 0}]
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[self._open_leg()],
+            on_list_call=claim_the_leg,
+            on_list_call_at=1,
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.delete(
+            "/api/v1/fleet/schedules/sched-1", headers=self.WRITE_HEADERS
+        )
+        assert resp.status_code == 409
+        assert provider.list_calls == 2
+        assert provider.delete_calls == []
+
+    async def test_update_refuses_times_while_the_leg_stays_timeless(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """Times sent for a leg that stays timeless are a 422, not dropped (#review 3)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(org_schedules=[self._open_leg()])
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+        base = {
+            "callsign": "QTR8103",
+            "origin_icao": "OTHH",
+            "destination_icao": "EBLG",
+        }
+        times = {
+            "scheduled_departure_utc": "2026-12-31T18:30:00Z",
+            "scheduled_arrival_utc": "2026-12-31T23:45:00Z",
+        }
+
+        # is_timeless omitted: the leg keeps its timeless flag, so times conflict.
+        resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={**base, **times},
+        )
+        assert resp.status_code == 422
+
+        # is_timeless explicitly true with times is the same conflict.
+        resp_explicit = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={**base, **times, "is_timeless": True},
+        )
+        assert resp_explicit.status_code == 422
+        assert provider.update_calls == []
+
+    async def test_update_validates_the_merged_times(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """Times merged from the request and the existing leg are validated (#review 4)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        timed_leg = self._open_leg(
+            isTimeless=False,
+            scheduledDepartureUtc="2026-12-31T18:30:00Z",
+            scheduledArrivalUtc="2026-12-31T23:45:00Z",
+        )
+        base = {
+            "callsign": "QTR8103",
+            "origin_icao": "OTHH",
+            "destination_icao": "EBLG",
+        }
+
+        provider = FakeScheduleWriteProvider(org_schedules=[timed_leg])
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        # Departure after the leg's inherited arrival: invalid merged pair.
+        resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={**base, "scheduled_departure_utc": "2027-01-01T00:00:00Z"},
+        )
+        assert resp.status_code == 422
+        assert "after" in resp.json()["error"]["message"]
+        assert provider.update_calls == []
+
+        # Departure before the inherited arrival: valid; arrival is inherited.
+        resp_ok = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={**base, "scheduled_departure_utc": "2026-12-31T16:00:00Z"},
+        )
+        assert resp_ok.status_code == 200
+        assert provider.update_calls[0]["scheduled_departure_utc"] == datetime(
+            2026, 12, 31, 16, 0, tzinfo=UTC
+        )
+        assert provider.update_calls[0]["scheduled_arrival_utc"] == datetime(
+            2026, 12, 31, 23, 45, tzinfo=UTC
+        )
+
+    async def test_delete_and_update_refuse_taxiing_legs_without_force(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """TaxiingToRunway / TaxiingToParking legs are treated as in flight (#review 5)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[
+                self._open_leg(id="sched-to-runway", status=4),
+                self._open_leg(id="sched-to-parking", status=10),
+            ]
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+        update_body = {
+            "callsign": "QTR8103",
+            "origin_icao": "OTHH",
+            "destination_icao": "EBLG",
+        }
+
+        update_resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-to-runway",
+            headers=self.WRITE_HEADERS,
+            json=update_body,
+        )
+        assert update_resp.status_code == 409
+        assert "in flight" in update_resp.json()["error"]["message"]
+        assert provider.update_calls == []
+
+        runway_resp = await async_client.delete(
+            "/api/v1/fleet/schedules/sched-to-runway", headers=self.WRITE_HEADERS
+        )
+        assert runway_resp.status_code == 409
+
+        parking_resp = await async_client.delete(
+            "/api/v1/fleet/schedules/sched-to-parking", headers=self.WRITE_HEADERS
+        )
+        assert parking_resp.status_code == 409
+        assert provider.delete_calls == []
+
+        forced = await async_client.delete(
+            "/api/v1/fleet/schedules/sched-to-runway?force=true",
+            headers=self.ADMIN_HEADERS,
+        )
+        assert forced.status_code == 200
+        assert provider.delete_calls == ["sched-to-runway"]
+
+    async def test_update_keeps_flight_type_zero(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """An omitted flight_type keeps the leg's 0 instead of turning it into 1 (#review 7)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(org_schedules=[self._open_leg(flightType=0)])
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={
+                "callsign": "QTR8103",
+                "origin_icao": "OTHH",
+                "destination_icao": "EBLG",
+            },
+        )
+        assert resp.status_code == 200
+        assert provider.update_calls[0]["flight_type"] == 0
+        assert resp.json()["data"]["flight_type"] == 0
+
+    async def test_update_resends_the_existing_flight_plan(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """PUT resends the leg's stored flightPlan (JSON string parsed) so IF keeps it (#review 8)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[
+                self._open_leg(
+                    flightPlan='{"flightPlanItems": [{"name": "OTHH", "identifier": "OTHH"}]}'
+                )
+            ]
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+
+        resp = await async_client.put(
+            "/api/v1/fleet/schedules/sched-1",
+            headers=self.WRITE_HEADERS,
+            json={
+                "callsign": "QTR8103",
+                "origin_icao": "OTHH",
+                "destination_icao": "EBLG",
+            },
+        )
+        assert resp.status_code == 200
+        assert provider.update_calls[0]["flight_plan"] == {
+            "flightPlanItems": [{"name": "OTHH", "identifier": "OTHH"}]
+        }
+
+    async def test_update_flight_plan_plain_text_and_absent(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        """A plain-text flightPlan is resent as-is; an absent one is not sent (#review 8)."""
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider(
+            org_schedules=[
+                self._open_leg(id="sched-plain", flightPlan="OTHH DCT EGLL"),
+                self._open_leg(id="sched-none"),
+            ]
+        )
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+        body = {
+            "callsign": "QTR8103",
+            "origin_icao": "OTHH",
+            "destination_icao": "EBLG",
+        }
+
+        resp_plain = await async_client.put(
+            "/api/v1/fleet/schedules/sched-plain",
+            headers=self.WRITE_HEADERS,
+            json=body,
+        )
+        assert resp_plain.status_code == 200
+        assert provider.update_calls[0]["flight_plan"] == "OTHH DCT EGLL"
+
+        resp_none = await async_client.put(
+            "/api/v1/fleet/schedules/sched-none",
+            headers=self.WRITE_HEADERS,
+            json=body,
+        )
+        assert resp_none.status_code == 200
+        assert provider.update_calls[1]["flight_plan"] is None
+
+
+class TestAircraftMutationLocking:
+    """Claim and takeover serialize with schedule update/delete on the per-aircraft lock (#review 2)."""
+
+    async def test_claim_waits_for_the_per_aircraft_lock(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        provider = FakeScheduleWriteProvider()
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        lock = get_reorder_lock_of(test_app, AC_APB_ID)
+        async with lock:
+            task = asyncio.create_task(
+                async_client.post(
+                    "/api/v1/fleet/aircraft/A7-APB/claim",
+                    headers=headers,
+                    json={
+                        "pilot_if_user_id": "pilot-new",
+                        "callsign": "QRV777",
+                        "origin_icao": "OTHH",
+                        "destination_icao": "OMDB",
+                    },
+                )
+            )
+            await asyncio.sleep(0.2)
+            # The claim cannot finish while another mutation holds the lock.
+            assert not task.done()
+
+        response = await task
+        assert response.status_code == 200
+        assert response.json()["data"]["status"] == "CLAIMED"
+        assert provider.assign_calls == [("sched-new-001", "pilot-new", 0)]
+
+    async def test_takeover_waits_for_the_per_aircraft_lock(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.fleet import get_fleet_claim_provider
+
+        aircraft = LiveAircraftState(
+            aircraft_id="ac-1",
+            registration="A7-APA",
+            state=AircraftState.STOPPED,
+            is_on_ground=False,
+            is_stopped=True,
+            pilot=PilotMetadata(user_id="old"),
+            active_schedule=ScheduleMetadata(
+                id="sched-1",
+                callsign="QRV1",
+                status="InFlight",
+                crew=[PilotMetadata(user_id="old")],
+            ),
+        )
+        calls: list[tuple[str, str]] = []
+
+        class Provider(FakeScheduleWriteProvider):
+            def __init__(self) -> None:
+                super().__init__(aircraft=aircraft)
+
+            async def get_schedule_crew(self, aircraft_id: str, schedule_id: str) -> set[str]:
+                return {"old"}
+
+            async def remove_crew(self, schedule_id: str, pilot_if_user_id: str) -> None:
+                calls.append(("remove", pilot_if_user_id))
+
+            async def assign_crew(
+                self, schedule_id: str, pilot_if_user_id: str, *, role: int = 0
+            ) -> None:
+                calls.append(("assign", pilot_if_user_id))
+
+        provider = Provider()
+        test_app.dependency_overrides[get_fleet_claim_provider] = lambda: provider
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        lock = get_reorder_lock_of(test_app, "ac-1")
+        async with lock:
+            task = asyncio.create_task(
+                async_client.post(
+                    "/api/v1/fleet/aircraft/A7-APA/takeover",
+                    headers=headers,
+                    json={"pilot_if_user_id": "new"},
+                )
+            )
+            await asyncio.sleep(0.2)
+            assert not task.done()
+
+        response = await task
+        assert response.status_code == 200
+        assert calls == [("remove", "old"), ("assign", "new")]
 
 
 class TestClaimPassesThroughFlightTypeAndBriefing:
