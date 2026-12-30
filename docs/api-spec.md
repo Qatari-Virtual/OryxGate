@@ -590,7 +590,9 @@ Submits an approved or pilot-filed PIREP to the Crew Center PHP API.
   "date": "2026-11-04",
   "aircraft_id": 6,
   "fuel_used": 28500.0,
-  "multiplier": "Event"
+  "multiplier": "Event",
+  "if_aircraft_id": "1a2b3c4d-0000-0000-0000-000000000000",
+  "if_flight_id": "5e6f7a8b-0000-0000-0000-000000000000"
 }
 ```
 - **Validation Rules:**
@@ -602,6 +604,8 @@ Submits an approved or pilot-filed PIREP to the Crew Center PHP API.
   - `aircraft_id`: integer `> 0`
   - `fuel_used`: number `>= 0`
   - `multiplier`: optional string
+  - `if_aircraft_id`: optional Infinite Flight organization aircraft UUID (forwarded to Crew Center; omitted from the upstream form when not given)
+  - `if_flight_id`: optional Infinite Flight flight log UUID (forwarded to Crew Center; omitted from the upstream form when not given)
 - **Response (200 OK):**
 ```json
 {

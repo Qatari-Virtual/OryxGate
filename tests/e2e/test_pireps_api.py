@@ -134,3 +134,79 @@ class TestPirepSubmissionEndpoint:
         assert body["error"]["code"] == "GATEWAY_TIMEOUT"
         assert "timed out" in body["error"]["message"]
         assert "request_id" in body["meta"]
+
+    async def test_submit_pirep_forwards_if_aircraft_and_flight_ids(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.pireps import get_crew_center_manager
+
+        captured: list[dict[str, Any]] = []
+
+        class MockCrewCenterManager:
+            async def submit_pirep(self, **kwargs: Any) -> dict[str, Any]:
+                captured.append(kwargs)
+                return {
+                    "status": 0,
+                    "pirep_id": 14921,
+                    "message": "PIREP submitted successfully.",
+                }
+
+        test_app.dependency_overrides[get_crew_center_manager] = lambda: MockCrewCenterManager()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        payload = self._valid_payload()
+        payload["if_aircraft_id"] = "11111111-2222-3333-4444-555555555555"
+        payload["if_flight_id"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        resp = await async_client.post("/api/v1/pireps", headers=headers, json=payload)
+        assert resp.status_code == 200
+
+        assert len(captured) == 1
+        assert captured[0]["if_aircraft_id"] == "11111111-2222-3333-4444-555555555555"
+        assert captured[0]["if_flight_id"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    async def test_submit_pirep_omits_if_ids_when_not_given(
+        self,
+        test_app: FastAPI,
+        async_client: AsyncClient,
+    ) -> None:
+        from app.api.v1.pireps import get_crew_center_manager
+
+        captured: list[dict[str, Any]] = []
+
+        class MockCrewCenterManager:
+            async def submit_pirep(self, **kwargs: Any) -> dict[str, Any]:
+                captured.append(kwargs)
+                return {
+                    "status": 0,
+                    "pirep_id": 14922,
+                    "message": "PIREP submitted successfully.",
+                }
+
+        test_app.dependency_overrides[get_crew_center_manager] = lambda: MockCrewCenterManager()
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        resp = await async_client.post(
+            "/api/v1/pireps", headers=headers, json=self._valid_payload()
+        )
+        assert resp.status_code == 200
+
+        assert len(captured) == 1
+        assert captured[0].get("if_aircraft_id") is None
+        assert captured[0].get("if_flight_id") is None
+
+    async def test_submit_pirep_rejects_invalid_if_aircraft_id_uuid(
+        self,
+        async_client: AsyncClient,
+    ) -> None:
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+        payload = self._valid_payload()
+        payload["if_aircraft_id"] = "not-a-uuid"
+
+        resp = await async_client.post("/api/v1/pireps", headers=headers, json=payload)
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error"]["code"] == "VALIDATION_ERROR"

@@ -30,6 +30,8 @@ class CrewCenterPirepProvider(Protocol):
         aircraft_id: int,
         fuel_used: float,
         multiplier: str | None = None,
+        if_aircraft_id: str | None = None,
+        if_flight_id: str | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -67,6 +69,8 @@ async def submit_pirep(
         aircraft_id=body.aircraft_id,
         fuel_used=body.fuel_used,
         multiplier=body.multiplier,
+        if_aircraft_id=body.if_aircraft_id,
+        if_flight_id=body.if_flight_id,
     )
     return PirepSubmitResponse(
         success=True,

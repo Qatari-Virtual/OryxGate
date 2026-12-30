@@ -145,6 +145,8 @@ Submits a pilot report for verification and hour logging.
   - `aircraft` (integer): Internal aircraft ID.
   - `fuel` (float): Fuel consumed in kg/lbs.
   - `multi` (string, optional): Event multiplier name.
+  - `if_aircraft_id` (string, optional): Infinite Flight organization aircraft UUID. Omitted from the form when not supplied. Requires Crew Center to accept the field (see Qatari-Virtual/OryxOps#189).
+  - `if_flight_id` (string, optional): Infinite Flight flight log UUID. Omitted from the form when not supplied. Requires Crew Center to accept the field (see Qatari-Virtual/OryxOps#189).
 
 #### `GET /aircraft`
 Returns the active aircraft catalog for the virtual airline, mapping human-readable names and ICAO types to numeric database IDs.
@@ -152,7 +154,7 @@ Returns the active aircraft catalog for the virtual airline, mapping human-reada
 #### `CrewCenterAPIManager` Specification (`app/upstream/crew_center.py`)
 - **Constructor:** `CrewCenterAPIManager(base_url: str, api_key: str | SecretStr, *, http_client: httpx.AsyncClient | None = None, request_timeout: float = 15.0)`
 - **Methods:**
-  - `submit_pirep(*, pilot_id: int, flight_num: str, departure: str, arrival: str, flight_time: str, date: str, aircraft_id: int, fuel_used: float, multiplier: str | None = None) -> dict[str, Any]`: Sends form-encoded `POST /pireps?apikey=<CC_API_KEY>` and returns `{"status": int, "pirep_id": int | None, "message": str}`.
+  - `submit_pirep(*, pilot_id: int, flight_num: str, departure: str, arrival: str, flight_time: str, date: str, aircraft_id: int, fuel_used: float, multiplier: str | None = None, if_aircraft_id: str | None = None, if_flight_id: str | None = None) -> dict[str, Any]`: Sends form-encoded `POST /pireps?apikey=<CC_API_KEY>` and returns `{"status": int, "pirep_id": int | None, "message": str}`. `if_aircraft_id` and `if_flight_id` are forwarded as form fields of the same name when non-empty; they are omitted from the upstream form otherwise.
   - `fetch_all_aircraft() -> dict[str, int]`: Sends `GET /aircraft?apikey=<CC_API_KEY>` and normalizes ICAO codes and aircraft names to numeric database IDs.
 - **Error Handling (`CrewCenterAPIError`):** Defined in `app/core/exceptions.py` (and re-exported by `app/upstream/crew_center.py`). Raised on HTTP timeouts (`504`), network errors (`502`), non-2xx HTTP statuses, invalid JSON, or PHP error envelopes (`success: false`, non-zero `status`, or non-empty `error`), without ever exposing `CC_API_KEY` in logs or exception messages.
 

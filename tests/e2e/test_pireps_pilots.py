@@ -181,3 +181,69 @@ class TestCrewCenterRoutesE2E:
         assert body["success"] is False
         assert body["error"]["code"] == "BAD_GATEWAY"
         assert "cc_test_key_67890" not in str(body)
+
+    async def test_post_pirep_forwards_if_aircraft_and_flight_ids_in_form(
+        self,
+        async_client: AsyncClient,
+    ) -> None:
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        with respx.mock(assert_all_called=True) as mock:
+            cc_route = mock.post("https://crew.qatarairwaysvirtual.com/api/pireps").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": 0,
+                        "pirep_id": 14930,
+                        "message": "PIREP submitted successfully.",
+                    },
+                )
+            )
+
+            payload = self._valid_pirep_payload()
+            payload["if_aircraft_id"] = "11111111-2222-3333-4444-555555555555"
+            payload["if_flight_id"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+            resp = await async_client.post(
+                "/api/v1/pireps",
+                headers=headers,
+                json=payload,
+            )
+
+        assert resp.status_code == 200
+        assert cc_route.call_count == 1
+        upstream_req = cc_route.calls[0].request
+        form = parse_qs(upstream_req.content.decode("utf-8"))
+        assert form["if_aircraft_id"] == ["11111111-2222-3333-4444-555555555555"]
+        assert form["if_flight_id"] == ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]
+
+    async def test_post_pirep_omits_if_ids_from_form_when_not_given(
+        self,
+        async_client: AsyncClient,
+    ) -> None:
+        headers = {"Authorization": "Bearer gw_test_token_alpha"}
+
+        with respx.mock(assert_all_called=True) as mock:
+            cc_route = mock.post("https://crew.qatarairwaysvirtual.com/api/pireps").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": 0,
+                        "pirep_id": 14931,
+                        "message": "PIREP submitted successfully.",
+                    },
+                )
+            )
+
+            resp = await async_client.post(
+                "/api/v1/pireps",
+                headers=headers,
+                json=self._valid_pirep_payload(),
+            )
+
+        assert resp.status_code == 200
+        assert cc_route.call_count == 1
+        upstream_req = cc_route.calls[0].request
+        form = parse_qs(upstream_req.content.decode("utf-8"))
+        assert "if_aircraft_id" not in form
+        assert "if_flight_id" not in form

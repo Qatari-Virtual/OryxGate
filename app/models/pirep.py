@@ -1,6 +1,7 @@
 """Pydantic schemas for PIREP submission (TASK-6.1)."""
 
 import re
+import uuid
 from datetime import date as dt_date
 
 from pydantic import BaseModel, Field, field_validator
@@ -9,6 +10,22 @@ from app.models.health import ResponseMeta
 
 _ICAO_RE = re.compile(r"^[A-Za-z0-9]{4}$")
 _FLIGHT_TIME_RE = re.compile(r"^\d{1,3}:[0-5]\d$")
+
+
+def _validate_optional_uuid(value: str | None) -> str | None:
+    """Strip and validate an optional UUID string; None/blank -> None."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        uuid.UUID(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            "Value must be a valid UUID (e.g. '00000000-0000-0000-0000-000000000000')."
+        ) from exc
+    return cleaned
 
 
 class PirepSubmitRequest(BaseModel):
@@ -23,6 +40,14 @@ class PirepSubmitRequest(BaseModel):
     aircraft_id: int = Field(..., gt=0, description="Crew Center internal aircraft ID")
     fuel_used: float = Field(..., ge=0.0, description="Fuel consumed")
     multiplier: str | None = Field(default=None, description="Optional event multiplier name")
+    if_aircraft_id: str | None = Field(
+        default=None,
+        description="Optional Infinite Flight organization aircraft UUID to forward to Crew Center",
+    )
+    if_flight_id: str | None = Field(
+        default=None,
+        description="Optional Infinite Flight flight log UUID to forward to Crew Center",
+    )
 
     @field_validator("flight_num")
     @classmethod
@@ -57,6 +82,11 @@ class PirepSubmitRequest(BaseModel):
         except ValueError as exc:
             raise ValueError("date must be formatted as YYYY-MM-DD.") from exc
         return cleaned
+
+    @field_validator("if_aircraft_id", "if_flight_id")
+    @classmethod
+    def _validate_if_uuids(cls, v: str | None) -> str | None:
+        return _validate_optional_uuid(v)
 
 
 class PirepSubmitData(BaseModel):

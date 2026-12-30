@@ -260,6 +260,8 @@ curl -s -X POST -H "Authorization: Bearer <GATEWAY_API_TOKEN>" \
 > [!NOTE]
 > - **`aircraft_id`**: Resolve from `GET /api/v1/aircraft/catalog`. The pilot's rank in Crew Center must be permitted to fly the selected aircraft.
 > - **`multiplier`** *(optional)*: Omit (or set `null`) for standard 1x flights (Crew Center defaults to `"None"`). If provided, it must match a valid Crew Center multiplier code (do not pass `"1x"`, which Crew Center rejects with `400`).
+> - **`if_aircraft_id`** *(optional)*: Infinite Flight organization aircraft UUID. Forwarded to Crew Center under the same field name; omitted from the upstream form when not supplied. Requires Crew Center to accept the field (see Qatari-Virtual/OryxOps#189).
+> - **`if_flight_id`** *(optional)*: Infinite Flight flight log UUID. Forwarded to Crew Center under the same field name; omitted from the upstream form when not supplied. Requires Crew Center to accept the field (see Qatari-Virtual/OryxOps#189).
 
 **Response Envelope:**
 ```json

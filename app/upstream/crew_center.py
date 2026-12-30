@@ -184,6 +184,8 @@ class CrewCenterAPIManager:
         aircraft_id: int,
         fuel_used: float,
         multiplier: str | None = None,
+        if_aircraft_id: str | None = None,
+        if_flight_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit a PIREP to the Crew Center PHP backend via form-encoded POST /pireps."""
         form_data: dict[str, Any] = {
@@ -198,6 +200,10 @@ class CrewCenterAPIManager:
         }
         if multiplier is not None and multiplier.strip():
             form_data["multi"] = multiplier.strip()
+        if if_aircraft_id is not None and if_aircraft_id.strip():
+            form_data["if_aircraft_id"] = if_aircraft_id.strip()
+        if if_flight_id is not None and if_flight_id.strip():
+            form_data["if_flight_id"] = if_flight_id.strip()
 
         payload = await self._request("POST", "/pireps", data=form_data)
         if not isinstance(payload, dict):
