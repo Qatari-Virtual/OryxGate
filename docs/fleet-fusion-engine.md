@@ -180,16 +180,59 @@ Infinite Flight live data is **never stored** outside the cache: a restart forge
 
 ---
 
-## 6. Architectural Boundary: Stateless Observer vs. Stateful Incident Manager
+## 6. Architectural Boundary: Observer and Monitor Owner
 
-It is vital to draw a clean boundary between OryxGate and the Oryxie Discord bot:
+| Responsibility | Handled By |
+| :--- | :--- |
+| **Telemetry Fusion & TOD Detection** | OryxGate |
+| **Duration & Stopped Timestamp Calculation** | OryxGate |
+| **Takeoff timers and crew release (`if_schedule_monitor_state`)** | OryxGate |
+| **Stopped flights and their claim state (`if_schedule_monitor_state`)** | OryxGate |
+| **Aircraft status and route availability (`if_aircraft_alerts`)** | OryxGate |
+| **Discord messages and their log (`if_dm_events`)** | Oryxie Discord Bot |
+| **Live Radar Map and Guard Console** | OryxOps |
 
-| Responsibility | Handled By (Phases 1–4) | Future / Long-Term |
+The fusion engine itself stays a pure observer. The state below is kept by `app/services/monitor_worker.py`, and OryxGate is its only writer. Oryxie and OryxOps use the endpoints in [api-spec.md](./api-spec.md#38-monitors--alerts).
+
+### 6.1. Lifecycle
+
+| Lifecycle | `takeoff` | `stopped` |
 | :--- | :--- | :--- |
-| **Telemetry Fusion & TOD Detection** | **OryxGate** | OryxGate |
-| **Duration & Stopped Timestamp Calculation** | **OryxGate** | OryxGate |
-| **Incident Escalation Timers & DM Waves** | **Oryxie Discord Bot** | Oryxie Discord Bot |
-| **`stopped_flights` MySQL Claim State Machine** | **Oryxie Discord Bot** | OryxGate (Phase 6/7) |
-| **Live Radar Map Visual Rendering** | **WebApp Frontend** | WebApp Frontend |
+| `monitoring` | The timer runs | Stopped in the air, nobody took over |
+| `warned` | The pilot was reminded in the last hours | Not used |
+| `claimed` | Not used | A pilot took over |
+| `unassigned` | The crew is off the schedule | The crew was released, the aircraft still needs a pilot |
+| `resolved` | Departed, or no longer waiting to depart | Resumed, landed or cancelled |
 
-**Design Rule:** For Phases 1–4, OryxGate is a **Stateless Observer**. It answers *"What is the exact physical state of the fleet right now?"* without maintaining stateful notification wave timers or claiming workflows. This ensures OryxGate remains ultra-fast, robust, and cleanly decoupled.
+There is one row per schedule. When a flight departs and later stops, its row changes from `takeoff` to `stopped`. Both kinds of stop count: `STOPPED_TOD` and `STOPPED` (`stopped_at_tod: false`).
+
+A stopped flight gets its row once two cycles in a row show it stopped, so one failed track request cannot open one. Stopped flights have **no waves and no escalation**. The row appears, Oryxie posts one recovery message for it, and the row closes when a pilot claims it or the flight goes on.
+
+### 6.2. Takeoff timers
+
+- **Which flight:** the first open schedule of an aircraft that has crew. The return leg gets its timer once the first leg is flown.
+- **Start:** when the aircraft is claimed through `POST /fleet/aircraft/{id}/claim`, or when the worker first sees the flight waiting. Other crew starts it again.
+- **Flights booked ahead:** a `scheduled_departure_utc` after the start moves the start to the departure.
+- **Overdue timers:** a timer more than 30 minutes past its limit that the running process never saw before the limit (worker off, or a row copied from the bot) is started again so that it ends after `MONITOR_WARNING_HOURS`, at least 1 hour.
+- **Limit:** 6 hours at a hub of the aircraft's airline, 12 hours elsewhere. Hubs are `MONITOR_HUB_ICAOS`, or `MONITOR_PARTNER_HUBS` for a partner's aircraft. The airport is `nearest_airport_icao`, else the departure airport of the schedule.
+- **Never** for an aircraft that is hangared or in `Maintenance`, or a schedule with `actual_departure_utc`. A running timer ends (`resolved`) when the aircraft is moved to the hangar, and a new one starts when it is back.
+- **Unknown position:** when Infinite Flight does not return the position of an aircraft, no timer starts and no stopped flight closes for it in that cycle.
+
+### 6.3. Release at the end of the timer
+
+Before it takes the crew off, the worker checks, not from the live snapshot:
+
+1. its own row, read again under the crew lock: still waiting, timer not started again;
+2. the schedule, read again: still open, not departed, still crewed;
+3. the aircraft's flight log, `GET /live/aircraft/{id}/flights` (cached for 60 seconds): no takeoff (`actualDepartureUtc`) since the timer started;
+4. each crew member's logbook, `GET /users/{id}/flights`: no flight since then with the callsign of the schedule or the registration and `totalTime` above zero. The logbook has no takeoff time and names the aircraft type, not the airframe.
+
+A flight found in 3 or 4 ends the timer without a release. **Any upstream error cancels the release**, and the next cycle tries again. Crew is removed with `DELETE /live/schedules/{scheduleId}/crew/{userId}` from that schedule only.
+
+> **Infinite Flight 26.6 Flight Lock:** PublicApi v3 has no endpoint to override a flight lock. The automatic release only takes crew off scheduled flights.
+
+### 6.4. Aircraft alerts
+
+`status_text` is `STOPPED IN AIR`, `ENROUTE`, `IN MAINTENANCE`, or `PARKED AT <ICAO>` (`PARKED` when the airport is unknown).
+
+`has_active_routes` tells whether the aircraft has an open schedule. When the last one is gone, `route_alert_sent` is 0 and the alert is due. It returns to 0 when routes reappear, so the next time they run out is announced too. An aircraft that has no routes when it is first seen is not announced.

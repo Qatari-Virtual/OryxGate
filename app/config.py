@@ -180,8 +180,59 @@ class Settings(BaseSettings):
         description="Cache TTL for IF v3 organization schedules (60s).",
     )
 
+    # Takeoff timers and stopped flights
+    monitor_enabled: bool = Field(
+        default=False,
+        description="Run the monitor worker. Needs the tables of deploy/sql/monitors.sql.",
+    )
+    monitor_interval_seconds: int = Field(
+        default=60, ge=60, description="Pause between two monitor cycles."
+    )
+    monitor_hub_hours: int = Field(default=6, ge=1, description="Takeoff limit at a hub.")
+    monitor_outstation_hours: int = Field(default=12, ge=1, description="Takeoff limit elsewhere.")
+    monitor_warning_hours: int = Field(
+        default=2, ge=0, description="A reminder is due this long before the limit."
+    )
+    monitor_hub_icaos: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["OTHH"],
+        description="Hub airports of the own fleet.",
+    )
+    monitor_partner_hubs: dict[str, list[str]] = Field(
+        default_factory=lambda: {
+            "BLRO": ["VHHH"],
+            "ECORE": ["LEMD"],
+            "IFKSKI": ["EGLL"],
+            "IFMPSK": ["SBGR", "SBBR"],
+            "IFFXQK": ["RJTT"],
+            "VHZNF": ["YSSY"],
+            "N762AN": ["KJFK", "KPHL", "KPHX", "KCLT", "KMIA", "KDFW", "KLAX"],
+            "N302NY": ["KJFK", "KPHL", "KPHX", "KCLT", "KMIA", "KDFW", "KLAX"],
+        },
+        description="Hub airports of partner aircraft, by registration without dashes.",
+    )
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+
+    @field_validator("monitor_hub_icaos", mode="before")
+    @classmethod
+    def split_hubs(cls, value: Any) -> Any:
+        """Accept a comma-delimited string or a JSON array."""
+        if isinstance(value, str):
+            text = value.strip()
+            value = json.loads(text) if text.startswith("[") else text.split(",")
+        if isinstance(value, list):
+            return [str(icao).strip().upper() for icao in value if str(icao).strip()]
+        return value
+
+    @field_validator("monitor_partner_hubs")
+    @classmethod
+    def normalize_partner_hubs(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Registrations match with or without dashes."""
+        return {
+            registration.replace("-", "").strip().upper(): [icao.strip().upper() for icao in hubs]
+            for registration, hubs in value.items()
+        }
 
     @field_validator("gateway_api_tokens", "admin_api_tokens", "if_login_api_tokens", mode="before")
     @classmethod

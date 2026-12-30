@@ -414,8 +414,12 @@ class IFLiveClient:
         *,
         page: int | None = None,
         page_size: int | None = None,
+        strict: bool = False,
     ) -> list[dict[str, Any]]:
-        """Fetch organization schedules from IF v3, auto-paginating when page is omitted."""
+        """Fetch organization schedules from IF v3, auto-paginating when page is omitted.
+
+        When a later page fails, returns the pages before it, or raises if ``strict``.
+        """
         org_id = organization_id or self._organization_id
         if page is not None:
             params: dict[str, Any] = {"page": page}
@@ -451,6 +455,8 @@ class IFLiveClient:
                 )
                 all_items.extend(self._extract_list_payload(next_payload))
             except IFLiveAPIError as exc:
+                if strict:
+                    raise
                 logger.warning(
                     "Stopping schedule pagination at page %d/%d due to upstream error: %s",
                     next_page,

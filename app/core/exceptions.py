@@ -53,6 +53,10 @@ class IFLiveRateLimitError(IFLiveAPIError):
     """Raised when Infinite Flight Live API v3 rate limits persist after retries."""
 
 
+class MonitorStoreError(Exception):
+    """Raised when the database fails or the monitor tables are missing."""
+
+
 class CrewCenterAPIError(Exception):
     """Raised when the Crew Center PHP API returns an error or is unreachable."""
 
@@ -293,6 +297,20 @@ async def crew_center_api_error_handler(
     )
 
 
+async def monitor_store_error_handler(
+    request: Request,
+    exc: MonitorStoreError,
+) -> ORJSONResponse:
+    """Return structured 503 JSON error when the monitor tables cannot be used."""
+    logger.warning("Monitor tables unavailable: %s", exc.__cause__ or exc)
+    return _build_upstream_error_response(
+        request=request,
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        code="MONITORS_UNAVAILABLE",
+        message=str(exc),
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register all global exception handlers onto the FastAPI application instance."""
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
@@ -301,4 +319,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(IFLiveAPIError, if_live_api_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(IFLiveAuthError, if_live_auth_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(CrewCenterAPIError, crew_center_api_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(MonitorStoreError, monitor_store_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)
