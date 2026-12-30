@@ -112,7 +112,7 @@ Infinite Flight's Public APIs strictly penalize aggressive polling. OryxGate act
 ### B. Single Source of Truth for State Fusion & Stateless Boundary
 - The logic that merges Infinite Flight v3 (persistent aircraft roster, schedule slots, claimed crew) with v2 (live multiplayer sessions, speed, breadcrumbs) and identifies **"Stopped at TOD / AP+ Hold"** belongs exclusively inside OryxGate. Downstream clients (Discord bots, WebApps) must never reimplement this heuristic.
 - **Stateless Observer Boundary:** Outside the two exceptions below, OryxGate is a stateless telemetry gateway. It never sends Discord messages; the Discord bot (Oryxie) owns those and `if_dm_events`.
-- **Monitor Exception:** OryxGate is the only writer of `if_schedule_monitor_state` and `if_aircraft_alerts` (takeoff timers, stopped flights, route alerts). `app/services/monitor_worker.py` and the `/monitors` and `/alerts` endpoints are the only ways to change them. See `docs/fleet-fusion-engine.md` section 6.
+- **Monitor Exception:** OryxGate is the only writer of `if_schedule_monitor_state` and `if_aircraft_alerts` (takeoff timers, stopped flights, route alerts). They change only through `app/services/monitor_worker.py`, the `/monitors` and `/alerts` endpoints, and the monitor updates made by fleet claim, release and takeover. See `docs/fleet-fusion-engine.md` section 6.
 - **Sign-In Exception:** `app/identity/` is stateful (sessions, codes, password hash upgrades). `app/main.py` mounts it on its own hostname; no other gateway code may depend on it beyond shared database typing. See `docs/identity-service-spec.md`.
 - **Null Island Filtering:** All telemetry and waypoint coordinates within $\pm 0.001^\circ$ of `(0.0, 0.0)` must be rejected as invalid simulator artifacts.
 

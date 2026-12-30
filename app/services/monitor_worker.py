@@ -37,6 +37,10 @@ logger = logging.getLogger("oryxgate.services.monitor_worker")
 # A claim or release may be newer than the schedules read for a cycle. Until a monitor is this
 # old, missing or other crew is not believed.
 SETTLE_TIME = timedelta(minutes=5)
+# A timer this long past its limit that this process never saw running was not being enforced:
+# the worker was off, or the row was copied from the bot. The pilot then gets a last notice.
+OVERDUE_AFTER = timedelta(minutes=30)
+MIN_NOTICE = timedelta(hours=1)
 
 _AIRBORNE_STATUSES = frozenset({"TAKEOFF", "INFLIGHT", "DIVERTED"})
 _DEPARTED_STATUSES = _AIRBORNE_STATUSES | {"TAXIINGTOPARKING"}
@@ -78,7 +82,7 @@ def _crew(schedule: ScheduleMetadata) -> list[str]:
     return [member.user_id for member in schedule.crew]
 
 
-def _has_departed(schedule: ScheduleMetadata) -> bool:
+def has_departed(schedule: ScheduleMetadata) -> bool:
     return (
         schedule.actual_departure_utc is not None
         or _plain(schedule.status) in _DEPARTED_STATUSES
@@ -165,6 +169,11 @@ class MonitorWorker:
         self._settings = settings
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
+        # Flights seen stopped in the last cycle. One failed track request can make a flying
+        # aircraft look stopped, so a stopped flight needs two cycles.
+        self._seen_stopped: set[str] = set()
+        # Timers seen before their limit, so a later delay is only Infinite Flight failing.
+        self._watched: set[tuple[str, datetime]] = set()
 
     def start(self) -> None:
         """Start the background task."""
@@ -241,12 +250,25 @@ class MonitorWorker:
                     exc,
                 )
 
+        stopped_before = self._seen_stopped
+        self._seen_stopped = {
+            flight.id
+            for aircraft in aircraft_by_id.values()
+            if aircraft.state is AircraftState.STOPPED
+            and (flight := aircraft.active_schedule) is not None
+            and flight.id is not None
+        }
         for aircraft in aircraft_by_id.values():
+            if aircraft.state is AircraftState.STOPPED:
+                flight = aircraft.active_schedule
+                if flight is None or flight.id not in stopped_before:
+                    continue
             new = self._missing_monitor(
                 aircraft, by_id, next_up.get(aircraft.aircraft_id), current
             )
             if new is not None:
                 await self._monitors.start(new)
+                self._watched.add((new.schedule_id, new.timer_started_at))
                 logger.info(
                     "Watching %s of %s (schedule %s)",
                     new.monitor_type.value,
@@ -279,7 +301,7 @@ class MonitorWorker:
 
         if not (aircraft.is_parked and can_run_timer(aircraft) and _position_is_known(aircraft)):
             return None
-        if next_up is None or next_up.id is None or _has_departed(next_up):
+        if next_up is None or next_up.id is None or has_departed(next_up):
             return None
         known = current.get(next_up.id)
         if known is not None and known.lifecycle is not MonitorLifecycle.RESOLVED:
@@ -347,7 +369,7 @@ class MonitorWorker:
         settled = self._is_settled(monitor)
         if schedule is None:
             return await self._move(monitor, MonitorLifecycle.RESOLVED) if settled else monitor
-        if _has_departed(schedule):
+        if has_departed(schedule):
             return await self._move(monitor, MonitorLifecycle.RESOLVED)
         if aircraft is None:
             return monitor
@@ -366,19 +388,59 @@ class MonitorWorker:
         if next_up is not None and next_up.id != monitor.schedule_id:
             # Another flight leaves first.
             return await self._move(monitor, MonitorLifecycle.RESOLVED) if settled else monitor
+        departure = schedule.scheduled_departure_utc
+        if departure is not None:
+            departure = normalize_utc_datetime(departure).replace(microsecond=0)
+            if departure > monitor.timer_started_at:
+                # A flight booked ahead: the time to take off counts from its departure.
+                return await self._restart(monitor, aircraft, schedule, departure)
         limit = timedelta(hours=monitor.limit_hours or self._settings.monitor_outstation_hours)
-        if self._clock() < monitor.timer_started_at + limit:
+        overdue = self._clock() - (monitor.timer_started_at + limit)
+        watched = (monitor.schedule_id, monitor.timer_started_at)
+        if overdue < timedelta(0):
+            self._watched.add(watched)
             return monitor
+        if overdue > OVERDUE_AFTER and watched not in self._watched:
+            notice = max(MIN_NOTICE, timedelta(hours=self._settings.monitor_warning_hours))
+            logger.info(
+                "%s (schedule %s) is overdue; releasing in %s unless it departs",
+                monitor.registration,
+                monitor.schedule_id,
+                notice,
+            )
+            return await self._restart(
+                monitor, aircraft, schedule, self._clock() - limit + notice
+            )
         async with self._source.crew_lock(monitor.aircraft_id):
             return await self._release(monitor)
+
+    async def _restart(
+        self,
+        monitor: ScheduleMonitor,
+        aircraft: LiveAircraftState,
+        schedule: ScheduleMetadata,
+        started_at: datetime,
+    ) -> ScheduleMonitor:
+        timer = self._timer(aircraft, monitor.schedule_id, schedule)
+        restarted = timer.model_copy(update={"timer_started_at": started_at})
+        await self._monitors.start(restarted)
+        return restarted
 
     async def _release(self, monitor: ScheduleMonitor) -> ScheduleMonitor:
         """Take the crew off a flight that did not depart in time.
 
         Asks Infinite Flight again first. Any error leaves everything as it is.
         """
+        # Read under the crew lock: a claim may have started a new timer meanwhile.
+        stored = await self._monitors.get(monitor.schedule_id)
+        if (
+            stored is None
+            or stored.lifecycle not in WAITING
+            or stored.timer_started_at != monitor.timer_started_at
+        ):
+            return stored or monitor
         schedule = await self._source.current_schedule(monitor.schedule_id)
-        if schedule is None or _has_departed(schedule):
+        if schedule is None or has_departed(schedule):
             return await self._move(monitor, MonitorLifecycle.RESOLVED)
         crew = _crew(schedule)
         if crew and monitor.crew_user_ids and monitor.crew_user_ids.isdisjoint(crew):

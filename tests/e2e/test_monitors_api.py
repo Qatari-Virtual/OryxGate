@@ -350,6 +350,18 @@ async def test_failed_release_leaves_the_monitor(
     assert await _lifecycle(monitors) == ("monitoring", None)
 
 
+async def test_departed_takeoff_is_not_released(
+    async_client: AsyncClient, monitors: MonitorsRepository, upstream: InfiniteFlight
+) -> None:
+    await monitors.start(_monitor(kind="takeoff"))
+    legs = await upstream.list_schedules()
+    legs[0]["actualDepartureUtc"] = utc_now().isoformat()
+    upstream.list_schedules = AsyncMock(return_value=legs)  # type: ignore[method-assign]
+    response = await async_client.post(f"{MONITORS}/s-1/release", headers=HEADERS, json={})
+    assert response.status_code == 409
+    assert upstream.crew == {"a"}
+
+
 async def test_alerts(async_client: AsyncClient, store: MonitorStore) -> None:
     alerts = AircraftAlertsRepository(store.manager)
     await alerts.save("ac-1", "A7-APC", "ENROUTE", True)

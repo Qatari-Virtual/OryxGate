@@ -1208,7 +1208,8 @@ Takes all crew off the schedule in Infinite Flight and sets the monitor to `unas
 - **Auth Required:** Yes (`write` scope)
 - **Request Body:** `{ "reason": "force_release" }` (`reason` is optional and only logged)
 - A schedule that has no crew any more only changes the monitor.
-- **Error Responses:** `404` no monitor for this schedule; `409` the monitor is already `unassigned` or `resolved`, or the schedule is no longer open; `429`, `502`, `503` Infinite Flight failed and the monitor is unchanged.
+- A takeoff timer is not released once its flight has departed. A stopped flight can be.
+- **Error Responses:** `404` no monitor for this schedule; `409` the monitor is already `unassigned` or `resolved`, the schedule is no longer open, or the flight of a takeoff timer has departed; `429`, `502`, `503` Infinite Flight failed and the monitor is unchanged.
 
 #### `GET /api/v1/alerts`
 Status and route availability of every aircraft, by registration.

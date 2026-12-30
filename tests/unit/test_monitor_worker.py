@@ -136,6 +136,11 @@ class World:
         self.now += timedelta(hours=hours, minutes=minutes)
         await self.worker.run_cycle()
 
+    async def see_stopped(self) -> None:
+        """A stopped flight is taken up in the second cycle that shows it."""
+        await self.worker.run_cycle()
+        await self.worker.run_cycle()
+
     async def monitor(self, schedule_id: str = "s-1") -> ScheduleMonitor:
         found = await self.monitors.get(schedule_id)
         assert found is not None
@@ -431,7 +436,7 @@ async def test_stopped_flight_until_it_resumes_or_lands(
     world.fleet = [
         _in_the_air(AircraftState.STOPPED, stopped_at_tod=at_tod, stopped_since=since)
     ]
-    await world.worker.run_cycle()
+    await world.see_stopped()
     await world.after(hours=10)
     rows = await world.monitors.find()
     assert [(row.monitor_type, row.lifecycle) for row in rows] == [("stopped", "monitoring")]
@@ -449,6 +454,7 @@ async def test_takeoff_timer_becomes_a_stopped_flight(world: World) -> None:
     world.legs = [_leg(status="InFlight")]
     world.fleet = [_in_the_air(AircraftState.STOPPED)]
     await world.after(hours=3)
+    await world.after(minutes=1)
     monitor = await world.monitor()
     assert (monitor.monitor_type, monitor.lifecycle) == ("stopped", "monitoring")
     assert monitor.claim_user_id is None
@@ -457,7 +463,7 @@ async def test_takeoff_timer_becomes_a_stopped_flight(world: World) -> None:
 async def test_claimed_stopped_flight_stays_claimed_until_it_goes_on(world: World) -> None:
     world.legs = [_leg(status="InFlight")]
     world.fleet = [_in_the_air(AircraftState.STOPPED)]
-    await world.worker.run_cycle()
+    await world.see_stopped()
     await world.monitors.claim_stopped("s-1", "b")
     await world.after(minutes=10)
     assert await world.lifecycle() == "claimed"
@@ -467,6 +473,7 @@ async def test_claimed_stopped_flight_stays_claimed_until_it_goes_on(world: Worl
 
     world.fleet = [_in_the_air(AircraftState.STOPPED, ("b",), pilot=PilotMetadata(user_id="b"))]
     await world.after(hours=1)
+    await world.after(minutes=1)
     stopped_again = await world.monitor()
     assert (stopped_again.lifecycle, stopped_again.claim_user_id) == ("monitoring", None)
 
@@ -474,7 +481,7 @@ async def test_claimed_stopped_flight_stays_claimed_until_it_goes_on(world: Worl
 async def test_flight_taken_over_before_it_was_seen(world: World) -> None:
     world.legs = [_leg(crew=("b",), status="InFlight")]
     world.fleet = [_in_the_air(AircraftState.STOPPED, ("b",))]
-    await world.worker.run_cycle()
+    await world.see_stopped()
     monitor = await world.monitor()
     assert (monitor.lifecycle, monitor.claim_user_id) == ("claimed", "b")
 
@@ -482,13 +489,56 @@ async def test_flight_taken_over_before_it_was_seen(world: World) -> None:
 async def test_missing_position_does_not_close_a_stopped_flight(world: World) -> None:
     world.legs = [_leg(status="InFlight")]
     world.fleet = [_in_the_air(AircraftState.STOPPED)]
-    await world.worker.run_cycle()
+    await world.see_stopped()
     world.fleet = [_aircraft(v3_state=None, nearest_airport_icao=None)]
     await world.after(minutes=1)
     assert await world.lifecycle() == "monitoring"
     world.fleet = []
     await world.after(minutes=1)
     assert await world.lifecycle() == "monitoring"
+
+
+async def test_one_stopped_reading_is_not_enough(world: World) -> None:
+    world.legs = [_leg(status="InFlight")]
+    world.fleet = [_in_the_air(AircraftState.STOPPED)]
+    await world.worker.run_cycle()
+    world.fleet = [_in_the_air(AircraftState.IN_FLIGHT)]
+    await world.after(minutes=1)
+    world.fleet = [_in_the_air(AircraftState.STOPPED)]
+    await world.after(minutes=1)
+    assert await world.monitors.find() == []
+
+
+async def test_overdue_timer_that_was_not_watched_gets_notice(world: World) -> None:
+    await world.worker.run_cycle()
+    # As after a pause, or for a row copied from the bot.
+    world.worker._watched.clear()
+    await world.after(hours=30)
+    assert world.removed == []
+    assert await world.lifecycle() == "monitoring"
+    await world.after(hours=2, minutes=-1)
+    assert world.removed == []
+    await world.after(minutes=1)
+    assert world.removed == [("s-1", "a")]
+
+
+async def test_timer_counts_from_a_later_scheduled_departure(world: World) -> None:
+    departure = world.now + timedelta(days=2)
+    world.legs = [_leg(scheduled_departure_utc=departure)]
+    await world.worker.run_cycle()
+    await world.after(minutes=1)
+    assert (await world.monitor()).timer_started_at == departure
+    await world.after(hours=47)
+    assert world.removed == []
+
+
+async def test_release_leaves_a_timer_that_was_started_again(world: World) -> None:
+    await world.worker.run_cycle()
+    stale = await world.monitor()
+    await world.monitors.start(stale.model_copy(update={"timer_started_at": world.now + timedelta(hours=1)}))
+    async with world.lock:
+        await world.worker._release(stale)
+    assert world.removed == []
 
 
 # ----------------------------------------------------------------------

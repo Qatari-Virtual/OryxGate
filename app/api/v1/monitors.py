@@ -21,7 +21,7 @@ from app.api.v1.fleet import (
 )
 from app.config import Settings, get_settings
 from app.core.cache import AsyncTTLCache
-from app.core.exceptions import current_iso_timestamp, get_request_id
+from app.core.exceptions import MonitorStoreError, current_iso_timestamp, get_request_id
 from app.core.security import CallerContext, get_current_token, require_scope
 from app.models.health import ResponseMeta
 from app.models.monitors import (
@@ -32,6 +32,7 @@ from app.models.monitors import (
     ScheduleMonitor,
 )
 from app.repositories.monitors import AircraftAlertsRepository, MonitorsRepository
+from app.services.monitor_worker import has_departed
 from app.upstream.database import DatabaseManager
 
 logger = logging.getLogger("oryxgate.api.monitors")
@@ -248,17 +249,26 @@ async def release_monitor(
         schedule = next((item for item in schedules if item.id == schedule_id), None)
         if schedule is None:
             raise _conflict(f"Schedule '{schedule_id}' is no longer open.")
+        # A stopped flight has departed by definition and may still be released.
+        if monitor.monitor_type is MonitorType.TAKEOFF and has_departed(schedule):
+            raise _conflict(f"The flight of schedule '{schedule_id}' has departed.")
         try:
             for member in schedule.crew:
                 await provider.remove_crew(schedule_id, member.user_id)
         finally:
             cache.invalidate("upstream:v3:schedules")
             cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
-    await monitors.move(schedule_id, MonitorLifecycle.UNASSIGNED, allowed=OPEN)
     logger.info(
         "Released %s (schedule %s): %s", monitor.registration, schedule_id, body.reason or "-"
     )
-    return MonitorResponse(data=await _get_monitor(monitors, schedule_id), meta=_meta(request))
+    # The crew is already gone, so a failing store must not report the release as failed.
+    released = monitor.model_copy(update={"lifecycle": MonitorLifecycle.UNASSIGNED})
+    try:
+        await monitors.move(schedule_id, MonitorLifecycle.UNASSIGNED, allowed=OPEN)
+        released = await _get_monitor(monitors, schedule_id)
+    except MonitorStoreError as exc:
+        logger.warning("Could not store the release of schedule %s: %s", schedule_id, exc)
+    return MonitorResponse(data=released, meta=_meta(request))
 
 
 @alerts_router.get("", response_model=AlertsResponse, summary="List Aircraft Alerts")

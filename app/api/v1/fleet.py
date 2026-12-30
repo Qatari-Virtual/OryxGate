@@ -1641,24 +1641,25 @@ async def claim_aircraft(
         cache.invalidate("upstream:v3:schedules")
         cache.invalidate(LIVE_SNAPSHOT_CACHE_KEY)
 
-    flight = aircraft.active_schedule
-    # With an earlier crewed flight, the worker starts this timer once that one is flown.
-    is_next = flight is None or not flight.crew or flight.id == schedule_id
-    if settings.monitor_enabled and is_next and can_run_timer(aircraft):
-        crew = [body.pilot_if_user_id]
-        if flight is not None and flight.id == schedule_id:
-            details = flight_snapshot(flight, crew)
-        else:
-            details = MonitorSnapshot(
-                callsign=body.callsign,
-                origin_icao=body.origin_icao,
-                destination_icao=body.destination_icao,
-                crew_user_ids=crew,
-            )
-        with _keep_going("takeoff timer", schedule_id):
-            await monitors.start(
-                takeoff_monitor(settings, aircraft, schedule_id, details, utc_now())
-            )
+        # Stored under the lock, so the worker cannot act on the timer of an earlier claim.
+        flight = aircraft.active_schedule
+        # With an earlier crewed flight, the worker starts this timer once that one is flown.
+        is_next = flight is None or not flight.crew or flight.id == schedule_id
+        if settings.monitor_enabled and is_next and can_run_timer(aircraft):
+            crew = [body.pilot_if_user_id]
+            if flight is not None and flight.id == schedule_id:
+                details = flight_snapshot(flight, crew)
+            else:
+                details = MonitorSnapshot(
+                    callsign=body.callsign,
+                    origin_icao=body.origin_icao,
+                    destination_icao=body.destination_icao,
+                    crew_user_ids=crew,
+                )
+            with _keep_going("takeoff timer", schedule_id):
+                await monitors.start(
+                    takeoff_monitor(settings, aircraft, schedule_id, details, utc_now())
+                )
 
     return ClaimAircraftResponse(
         success=True,
@@ -2928,10 +2929,12 @@ async def get_aircraft_flights(
     async def _fetch_flights() -> list[dict[str, Any]]:
         return await provider.list_aircraft_flights(aircraft_id, page=page, page_size=page_size)
 
+    # No stale fallback: flight logs may not be served from memory past their lifetime.
     flights_res = await cache.get_or_fetch(
         cache_key,
         _fetch_flights,
         ttl=60.0,
+        allow_stale_on_error=False,
     )
     flights = list(flights_res.value)
     return AircraftFlightsResponse(
