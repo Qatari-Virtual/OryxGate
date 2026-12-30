@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import time
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
 
@@ -504,21 +505,123 @@ class IFLiveClient:
         destination_icao: str,
         flight_type: int = 1,
         is_timeless: bool = True,
+        briefing: str | None = None,
+        scheduled_departure_utc: datetime | str | None = None,
+        scheduled_arrival_utc: datetime | str | None = None,
     ) -> dict[str, Any]:
-        """Create a new schedule for an organization aircraft via live:schedules.write."""
+        """Create a schedule for an organization aircraft via live:schedules.write.
+
+        The new schedule is appended to the end of the aircraft's schedule list.
+        `briefing` and the scheduled times are only sent when set; a timeless
+        schedule (the default) carries no times.
+        """
         payload = await self._request(
             "POST",
             f"/live/aircraft/{aircraft_id}/schedules",
-            json_body={
-                "callsign": callsign,
-                "flightType": flight_type,
-                "originIcao": origin_icao,
-                "destinationIcao": destination_icao,
-                "isTimeless": is_timeless,
-            },
+            json_body=self._build_schedule_request_body(
+                callsign=callsign,
+                origin_icao=origin_icao,
+                destination_icao=destination_icao,
+                flight_type=flight_type,
+                is_timeless=is_timeless,
+                briefing=briefing,
+                scheduled_departure_utc=scheduled_departure_utc,
+                scheduled_arrival_utc=scheduled_arrival_utc,
+            ),
             retry_on_ambiguous=False,
         )
         return self._extract_dict_payload(payload)
+
+    async def update_aircraft_schedule(
+        self,
+        schedule_id: str,
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+        flight_type: int = 1,
+        is_timeless: bool = True,
+        briefing: str | None = None,
+        scheduled_departure_utc: datetime | str | None = None,
+        scheduled_arrival_utc: datetime | str | None = None,
+        flight_plan: Any | None = None,
+    ) -> dict[str, Any]:
+        """Update a schedule via PUT /live/schedules/{scheduleId} (same body as create).
+
+        `flight_plan` resends the schedule's stored plan (parsed from the read)
+        so Infinite Flight does not wipe it; it is omitted when None.
+        """
+        payload = await self._request(
+            "PUT",
+            f"/live/schedules/{schedule_id}",
+            json_body=self._build_schedule_request_body(
+                callsign=callsign,
+                origin_icao=origin_icao,
+                destination_icao=destination_icao,
+                flight_type=flight_type,
+                is_timeless=is_timeless,
+                briefing=briefing,
+                scheduled_departure_utc=scheduled_departure_utc,
+                scheduled_arrival_utc=scheduled_arrival_utc,
+                flight_plan=flight_plan,
+            ),
+            retry_on_ambiguous=False,
+        )
+        return self._extract_dict_payload(payload)
+
+    async def delete_aircraft_schedule(self, schedule_id: str) -> bool:
+        """Delete a schedule via DELETE /live/schedules/{scheduleId}."""
+        payload = await self._request(
+            "DELETE",
+            f"/live/schedules/{schedule_id}",
+            retry_on_ambiguous=False,
+        )
+        return payload is True or (isinstance(payload, dict) and payload.get("result") is True)
+
+    @staticmethod
+    def _build_schedule_request_body(
+        *,
+        callsign: str,
+        origin_icao: str,
+        destination_icao: str,
+        flight_type: int,
+        is_timeless: bool,
+        briefing: str | None,
+        scheduled_departure_utc: datetime | str | None,
+        scheduled_arrival_utc: datetime | str | None,
+        flight_plan: Any | None = None,
+    ) -> dict[str, Any]:
+        """Build an IF v3 ScheduleRequest body from gateway-side parameters."""
+        body: dict[str, Any] = {
+            "callsign": callsign,
+            "flightType": flight_type,
+            "originIcao": origin_icao,
+            "destinationIcao": destination_icao,
+            "isTimeless": is_timeless,
+        }
+        if briefing:
+            body["briefing"] = briefing
+        if flight_plan is not None:
+            body["flightPlan"] = flight_plan
+        if not is_timeless:
+            departure = IFLiveClient._format_if_utc(scheduled_departure_utc)
+            arrival = IFLiveClient._format_if_utc(scheduled_arrival_utc)
+            if departure is not None:
+                body["scheduledDepartureUtc"] = departure
+            if arrival is not None:
+                body["scheduledArrivalUtc"] = arrival
+        return body
+
+    @staticmethod
+    def _format_if_utc(value: datetime | str | None) -> str | None:
+        """Serialize a datetime or ISO string as an IF v3 UTC date-time string."""
+        if value is None or value == "":
+            return None
+        if isinstance(value, str):
+            return value
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
     async def reorder_aircraft_schedule(
         self,

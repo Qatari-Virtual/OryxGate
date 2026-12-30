@@ -33,6 +33,7 @@ from app.models.pilot import (
     PilotIdentifyData,
     PilotIdentifyRequest,
     PilotIdentifyResponse,
+    PilotLandingStat,
 )
 from app.services.token_manager import ServerTokenProvider, TokenManager
 from app.upstream.database import DatabaseManager
@@ -302,6 +303,14 @@ async def get_pilot_flights(
             is_active=bool(raw.get("isActive", False)),
             has_taken_off=bool(raw.get("hasTakenOff") or raw.get("takeoffTime")),
             takeoff_at=raw.get("takeoffTime") or raw.get("takeoffAt"),
+            fuel_used_kg=raw.get("fuelUsedKg")
+            if isinstance(raw.get("fuelUsedKg"), int | float)
+            else None,
+            landing_stats=[
+                PilotLandingStat.model_validate(stat)
+                for stat in raw.get("landingStats") or []
+                if isinstance(stat, dict)
+            ],
         )
         ref_ts = item.takeoff_at or item.created_at
         if since_utc is not None and (ref_ts is None or ref_ts < since_utc):

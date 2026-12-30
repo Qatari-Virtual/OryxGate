@@ -39,7 +39,9 @@ class MultiplayerMetadata(BaseModel):
     is_in_multiplayer: bool = Field(
         default=False, description="Whether aircraft is currently active in a multiplayer session"
     )
-    flight_id: str | None = Field(default=None, description="Infinite Flight multiplayer flight UUID")
+    flight_id: str | None = Field(
+        default=None, description="Infinite Flight multiplayer flight UUID"
+    )
     session_id: str | None = Field(
         default=None, description="Infinite Flight multiplayer session UUID"
     )
@@ -80,6 +82,31 @@ class OrganizationScheduleItem(ScheduleMetadata):
     aircraft_id: str | None = Field(default=None, description="Organization aircraft UUID")
     registration: str | None = Field(default=None, description="Resolved airframe registration")
     sequence: int | None = Field(default=None, description="Schedule sequence order")
+    is_timeless: bool | None = Field(
+        default=None,
+        description="True when the schedule has no times and pilots fly it when they want",
+    )
+    scheduled_departure_utc: datetime | None = Field(
+        default=None,
+        description="Planned departure UTC; null for timeless legs "
+        "(Infinite Flight reports 0001-01-01T00:00:00Z)",
+    )
+    scheduled_arrival_utc: datetime | None = Field(
+        default=None,
+        description="Planned arrival UTC; null for timeless legs "
+        "(Infinite Flight reports 0001-01-01T00:00:00Z)",
+    )
+
+    @field_validator("scheduled_departure_utc", "scheduled_arrival_utc", mode="before")
+    @classmethod
+    def _coerce_schedule_time_utc(cls, v: Any) -> datetime | None:
+        """Normalize upstream times and map the timeless sentinel 0001-01-01 to null."""
+        if v is None or v == "":
+            return None
+        parsed = normalize_utc_datetime(v)
+        if parsed.year <= 1:
+            return None
+        return parsed
 
 
 class LiveAircraftState(BaseModel):
