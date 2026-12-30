@@ -170,7 +170,7 @@ A parked aircraft without a position gets `telemetry` from, in this order:
 1. **Its track** (hangared only): the last point of the persistent aircraft's own track (flight ID = aircraft ID), if it is at a standstill. Read with `asyncio.Semaphore(2)` and cached for **1 hour**, failures included, because a hangared aircraft's track does not change.
 2. **The last position seen** while it was on the ground, kept in the in-memory cache for up to 30 days.
 
-Without either, `telemetry` stays `null`, and clients show the aircraft as in the virtual hangar.
+A hangared aircraft also gets `next_departure_icao`: the departure airport of its first open schedule (lowest `sequence`). Clients use it when there is no `telemetry`, and show the aircraft as in the virtual hangar when both are missing.
 
 Infinite Flight live data is **never stored** outside the cache: a restart forgets the remembered positions.
 

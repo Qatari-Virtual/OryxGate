@@ -754,7 +754,14 @@ class LiveFleetService:
             _extract_id(ac, "id", "aircraft_id") for ac in aircraft_list if _is_hangared(ac)
         }
         consolidated = [
-            state.model_copy(update={"is_hangared": True}) if state.aircraft_id in hangared else state
+            state.model_copy(
+                update={
+                    "is_hangared": True,
+                    "next_departure_icao": _next_departure(schedules_map.get(state.aircraft_id, ())),
+                }
+            )
+            if state.aircraft_id in hangared
+            else state
             for state in consolidated
         ]
         if get_hangar_route is not None and route_session_id:
@@ -1012,6 +1019,19 @@ def extract_schedule_crew(sched: Mapping[str, Any]) -> list[PilotMetadata]:
 def _extract_schedule_crew_ids(sched: Mapping[str, Any]) -> set[str]:
     """Return all assigned pilot/crew user IDs on a schedule record."""
     return {member.user_id for member in extract_schedule_crew(sched)}
+
+
+def _next_departure(schedules: Sequence[Mapping[str, Any]]) -> str | None:
+    """Departure airport of the first schedule still to be flown."""
+    upcoming = [
+        sched
+        for sched in schedules
+        if not is_inactive_schedule_status(normalize_schedule_status(sched))
+    ]
+    for sched in sorted(upcoming, key=lambda item: _extract_float(item, "sequence") or 0.0):
+        if icao := _extract_optional_str(sched, "originIcao", "origin_icao", "origin"):
+            return icao
+    return None
 
 
 def _build_schedule_metadata(

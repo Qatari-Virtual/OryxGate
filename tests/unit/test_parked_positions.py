@@ -20,7 +20,9 @@ def _point(speed: float, latitude: float = -37.0) -> dict[str, Any]:
 
 
 async def _fuse(
-    aircraft: dict[str, Any], track: list[dict[str, Any]] | Exception
+    aircraft: dict[str, Any],
+    track: list[dict[str, Any]] | Exception,
+    schedules: list[dict[str, Any]] | None = None,
 ) -> tuple[LiveAircraftState, list[tuple[str, str]]]:
     calls: list[tuple[str, str]] = []
 
@@ -33,6 +35,7 @@ async def _fuse(
     snapshot = await LiveFleetService().fuse_fleet(
         aircraft_list=[aircraft],
         candidate_flights=[],
+        schedules_by_aircraft={"ac-1": schedules or []},
         get_hangar_route=read,
         route_session_id="expert",
     )
@@ -59,6 +62,22 @@ class TestHangaredAircraft:
 
         assert state.is_hangared is True
         assert state.telemetry is None
+
+    async def test_says_where_the_next_flight_leaves_from(self) -> None:
+        schedules = [
+            {"originIcao": "OTHH", "sequence": 3, "status": "Scheduled"},
+            {"originIcao": "NZAA", "sequence": 2, "status": "Scheduled"},
+            {"originIcao": "EGLL", "sequence": 1, "status": "Completed"},
+        ]
+
+        state, _ = await _fuse(HANGARED, [], schedules)
+
+        assert state.next_departure_icao == "NZAA"
+
+    async def test_no_departure_without_an_upcoming_flight(self) -> None:
+        state, _ = await _fuse(HANGARED, [])
+
+        assert state.next_departure_icao is None
 
     async def test_a_visible_aircraft_is_not_flagged_or_looked_up(self) -> None:
         state, calls = await _fuse({**HANGARED, "visibility": 1}, [_point(0.0)])

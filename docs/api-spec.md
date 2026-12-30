@@ -164,6 +164,7 @@ Serves the lightweight Developer Verification Web UI HTML page for visually insp
 
 #### `GET /api/v1/fleet/live`
 - `is_hangared`: the aircraft is in Infinite Flight's virtual hangar. It keeps the `telemetry` of where it was last parked when that is known ([fleet-fusion-engine.md](fleet-fusion-engine.md) section 5b).
+- `next_departure_icao`: for a hangared aircraft with an upcoming schedule, where that flight leaves from. Use it when `telemetry` is `null`.
 Returns the consolidated live snapshot of the entire organization fleet, including parked ground aircraft, active multiplayer flights, and stopped aircraft.
 - **Auth Required:** Yes
 - **Query Parameters:**
