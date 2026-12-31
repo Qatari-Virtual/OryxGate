@@ -956,6 +956,59 @@ Returns cached mapping of aircraft names and ICAO types to Crew Center database 
 
 ---
 
+#### Live Fleet PIREPs (GATE-14)
+
+One place for Oryxie's Live Fleet PIREP rules, so no caller has to implement them or ask the pilot to pick anything.
+
+**Rules** (applied by the gateway, never taken from the caller):
+
+| What | Rule |
+| :--- | :--- |
+| Flights | Flight log (#108) entries with status `Completed` that landed in the last 72 hours |
+| Pilots | Everyone in `pilot_flight_times` (in control) or `crew`, so a flight started by one pilot and landed by another has both. At most two: the two longest in control. Pilot 1 was in control first |
+| Time | `flight_time_minutes` rounded half up to whole minutes; two pilots get half each, the odd minute to Pilot 1 |
+| Multiplier | Per pilot: `200000` with `activeLifts > 0` in the organization, else `150000` (also when the lookup fails) |
+| PIREP | `aircraft_id` 11, `fuel_used` 0, `flight_num` = registration, date = arrival (else departure), UTC |
+| Already filed | A pending or accepted PIREP of that pilot with the same departure and arrival, under the registration (or `FLEET` with aircraft 11), dated the flight date or the day after. Each PIREP counts for one flight only |
+| Similar | Same pilot, route and date under another flight number: a warning, not a block |
+
+A pilot without an active VA account (`not_linked`) keeps their share: it is not moved to the other pilot.
+
+##### `GET /api/v1/pireps/fleet/flights?if_user_id=`
+
+Read token. The completed flights this Infinite Flight user was a pilot of, newest first. Flight log data rules apply as for `/fleet/flights`: in memory only.
+
+```json
+{
+  "success": true,
+  "data": {
+    "complete": true,
+    "lift_check_ok": true,
+    "flights": [{
+      "aircraft_id": "uuid", "flight_id": "uuid", "registration": "A7-BAA",
+      "departure": "OTHH", "arrival": "EGLL", "date": "2026-12-30",
+      "departed_at": "2026-12-30T06:42:00Z", "arrived_at": "2026-12-30T11:51:00Z",
+      "total_time": "05:09", "blocker": null,
+      "pilots": [{
+        "if_user_id": "uuid", "pilot_id": 7, "callsign": "QRV007", "name": "A Pilot",
+        "control_seconds": 10800, "flight_time": "02:35", "multiplier": "200000",
+        "has_active_lift": true, "status": "ready", "similar_pirep": false
+      }]
+    }]
+  }
+}
+```
+
+`status` is `ready`, `filed` or `not_linked`. `blocker` is `no_route` or `no_flight_time` when the flight cannot be filed. `complete` is `false` when an aircraft's log could not be read.
+
+##### `POST /api/v1/pireps/fleet`
+
+Write token. Body: `{"if_user_id": "uuid", "aircraft_id": "uuid", "flight_id": "uuid"}`. The flight is read again, and one PIREP is submitted for every pilot who is `ready`. Calls for one flight run one at a time (one gateway worker).
+
+`data.results` holds one entry per pilot: `pilot_id`, `callsign`, `status` (`filed`, `already_filed`, `not_linked`, `failed`), `flight_time`, `multiplier`, `message`. A failure for one pilot does not stop the other; calling again files only what is missing.
+
+Errors: `403` the user is not a pilot of the flight; `404` unknown aircraft, or no such completed flight in the last 72 hours; `422` the flight has a `blocker`.
+
 ### 3.5. Pilots & Flight History
 
 #### `GET /api/v1/pilots/{identifier}`

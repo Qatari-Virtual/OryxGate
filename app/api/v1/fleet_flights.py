@@ -193,7 +193,7 @@ def _flight_log_cache_key(aircraft_id: str, page: int, page_size: int) -> str:
     return f"{FLIGHT_LOG_CACHE_PREFIX}{aircraft_id}:p{page}:s{page_size}"
 
 
-def _make_page_fetcher(
+def make_page_fetcher(
     cache: AsyncTTLCache,
     provider: AircraftFlightsProvider,
     *,
@@ -219,7 +219,7 @@ def _fetched_at_from_age(age_seconds: float) -> datetime:
     return datetime.now(UTC) - timedelta(seconds=max(0.0, age_seconds))
 
 
-async def _cached_roster(
+async def cached_roster(
     cache: AsyncTTLCache,
     provider: AircraftFlightsProvider,
     settings: Settings,
@@ -252,7 +252,7 @@ async def get_aircraft_flight_log(
 ) -> AircraftFlightLogResponse:
     """Serve one aircraft's flight log page from the shared in-memory cache."""
     ttl = clamp_flight_log_ttl(float(settings.cache_ttl_flight_log))
-    roster_res = await _cached_roster(cache, provider, settings)
+    roster_res = await cached_roster(cache, provider, settings)
 
     resolved = _resolve_roster_aircraft(roster_res.value, registration_or_id)
     if resolved is None:
@@ -262,7 +262,7 @@ async def get_aircraft_flight_log(
         )
     aircraft_id, registration = resolved
 
-    fetch_page = _make_page_fetcher(cache, provider, page_size=page_size, ttl=ttl)
+    fetch_page = make_page_fetcher(cache, provider, page_size=page_size, ttl=ttl)
     lookup = await fetch_page(aircraft_id, page)
     page_data = normalize_flight_page(lookup.value)
     flights = [
@@ -315,9 +315,9 @@ async def get_fleet_flights(
     """Sweep the whole fleet's flight logs newest first, stopping at `since`."""
     ttl = clamp_flight_log_ttl(float(settings.cache_ttl_flight_log))
     since_utc = normalize_utc_datetime(since)
-    roster_res = await _cached_roster(cache, provider, settings)
+    roster_res = await cached_roster(cache, provider, settings)
 
-    fetch_page = _make_page_fetcher(cache, provider, page_size=FLEET_FLIGHTS_PAGE_SIZE, ttl=ttl)
+    fetch_page = make_page_fetcher(cache, provider, page_size=FLEET_FLIGHTS_PAGE_SIZE, ttl=ttl)
     collection = await collect_fleet_flights(
         roster_res.value,
         fetch_page,
